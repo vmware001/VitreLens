@@ -72,7 +72,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     private HorizontalScrollView filmRow;
     private LinearLayout filmstrip;
     private boolean batching;
-    private Bitmap backdropBmp;
+    private GlassLens.Scene scene;
     private View hint;
     private TextView status, sizeInfo, btnPick, btnExport, btnDetail;
     private boolean detailMode;
@@ -212,7 +212,8 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         findViewById(R.id.pickPhotos).setOnClickListener(v -> pickImage());
         findViewById(R.id.pickClip).setOnClickListener(v -> pickVideo());
         arrangeWorkspace();
-        setBackdrop(GlassCardDrawable.aurora());
+        Bitmap aurora = GlassCardDrawable.aurora();
+        setBackdrop(new GlassLens.Scene(aurora, aurora));
         btnExport.setAlpha(.48f);
         btnExport.setOnClickListener(v -> export());
         btnExport.setEnabled(false);
@@ -355,15 +356,15 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         });
     }
 
-    private void setBackdrop(Bitmap bg) {
-        backdropBmp = bg;
-        backdrop.setImageBitmap(bg);
+    private void setBackdrop(GlassLens.Scene bg) {
+        scene = bg;
+        backdrop.setImageBitmap(bg.frost);
         refreshGlass();
     }
 
     private void refreshGlass() {
-        for (GlassCardDrawable pane : panels) pane.update(backdropBmp);
-        buttons.update(backdropBmp);
+        for (GlassCardDrawable pane : panels) pane.update(scene);
+        buttons.update(scene);
     }
 
     private void setReady(boolean ready) {
@@ -1293,11 +1294,11 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                     work.recycle();
                     return;
                 }
-                Bitmap bg = updateBackground ? makeBackdrop(videoRawFrame) : null;
+                GlassLens.Scene bg = updateBackground ? makeBackdrop(videoRawFrame) : null;
                 ui.post(() -> {
                     if (seq != videoPreviewSeq || videoClip != clip) {
                         recycleQuietly(work);
-                        recycleQuietly(bg);
+                        if (bg != null) bg.discard();
                         return;
                     }
                     previewBase = work;
@@ -1357,13 +1358,13 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                     recycleQuietly(base);
                     return;
                 }
-                Bitmap bg = base == null ? null : makeBackdrop(base);
+                GlassLens.Scene bg = base == null ? null : makeBackdrop(base);
                 ui.post(() -> {
                     if (isDestroyed()) return;
                     if (pd != null) pd.dismiss();
                     if (id != loadId) {
                         recycleQuietly(base);
-                        recycleQuietly(bg);
+                        if (bg != null) bg.discard();
                         return;
                     }
                     srcUri = uri;
@@ -1403,18 +1404,26 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         });
     }
 
-    /** Create a bounded texture on the GL queue. The view and its lenses share centerCrop. */
-    private Bitmap makeBackdrop(Bitmap src) {
+    /** Create bounded textures on the GL queue. The view and its lenses share centerCrop. */
+    private GlassLens.Scene makeBackdrop(Bitmap src) {
         int w = src.getWidth(), h = src.getHeight();
         int[] dims = ImageSize.fit(w, h, 384, 100000);
         int vw = dims[0], vh = dims[1];
         Bitmap out = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
-        new Canvas(out).drawBitmap(src, null, new Rect(0, 0, vw, vh), backdropPaint);
+        Canvas canvas = new Canvas(out);
+        // Keep each channel opaque even when the input is a transparent PNG.
+        if (src.hasAlpha()) canvas.drawColor(0xFF091222);
+        canvas.drawBitmap(src, null, new Rect(0, 0, vw, vh), backdropPaint);
         if (backdropPx == null || backdropPx.length < vw * vh) backdropPx = new int[vw * vh];
         out.getPixels(backdropPx, 0, vw, 0, 0, vw, vh);
         Blur.boxBlur(backdropPx, vw, vh, Math.max(2, Math.min(vw, vh) / 32));
+        // Preserve the pre-blur thumbnail for the curved rim. No second decode or resize.
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            Bitmap frost = Bitmap.createBitmap(backdropPx, vw, vh, Bitmap.Config.ARGB_8888);
+            return new GlassLens.Scene(frost, out);
+        }
         out.setPixels(backdropPx, 0, vw, 0, 0, vw, vh);
-        return out;
+        return new GlassLens.Scene(out, out);
     }
 
     /** A zero edge requests the export resolution. Only export requires mutable pixels. */

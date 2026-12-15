@@ -13,7 +13,7 @@ final class GlassCardDrawable extends Drawable {
     private final float radius, density;
     private final GlassLens optics;
     private final boolean stage;
-    private Bitmap image;
+    private GlassLens.Scene image;
 
     GlassCardDrawable(View host, View backdrop, int dp, boolean stage) {
         optics = new GlassLens(host, backdrop);
@@ -28,7 +28,7 @@ final class GlassCardDrawable extends Drawable {
         });
     }
 
-    void update(Bitmap image) {
+    void update(GlassLens.Scene image) {
         this.image = image;
         if (!getBounds().isEmpty()) updateLens(getBounds().width(), getBounds().height());
         invalidateSelf();
@@ -100,7 +100,39 @@ final class GlassCardDrawable extends Drawable {
                 Shader.TileMode.CLAMP));
         c.drawRect(0, 345, 420, 840, paint);
         glow(c, paint, 210, 245, 142, 0xCB092445);
+        // Thin curved bands give the launch lenses something to bend before media is loaded.
+        Path arc = new Path();
+        arc.moveTo(-20, 252);
+        arc.cubicTo(165, 530, 303, 323, 446, 244);
+        ribbon(c, paint, arc, 0xFF65F9F5, 0xFFB4A6FF);
+        arc.reset();
+        arc.moveTo(118, -35);
+        arc.cubicTo(278, -30, 250, 170, 446, 50);
+        ribbon(c, paint, arc, 0xFF47C8ED, 0xFF8487FF);
+        arc.reset();
+        arc.moveTo(-15, 405);
+        arc.cubicTo(105, 581, 268, 381, 440, 506);
+        ribbon(c, paint, arc, 0xFF40CECD, 0xFF5D7CFF);
         return b;
+    }
+
+    private static void ribbon(Canvas c, Paint p, Path path, int start, int end) {
+        p.setShader(new LinearGradient(0, 0, c.getWidth(), 0, start, end, Shader.TileMode.CLAMP));
+        p.setStyle(Paint.Style.STROKE);
+        // Software Canvas, generated once. Blur the light, keep its narrow core in focus.
+        p.setStrokeWidth(28);
+        p.setMaskFilter(new BlurMaskFilter(16, BlurMaskFilter.Blur.NORMAL));
+        p.setAlpha(84);
+        c.drawPath(path, p);
+        p.setStrokeWidth(8);
+        p.setMaskFilter(new BlurMaskFilter(5, BlurMaskFilter.Blur.NORMAL));
+        p.setAlpha(96);
+        c.drawPath(path, p);
+        p.setMaskFilter(null);
+        p.setStrokeWidth(1.6f);
+        p.setAlpha(186);
+        c.drawPath(path, p);
+        p.setAlpha(255);
     }
 
     private static void glow(Canvas c, Paint p, float x, float y, float size, int color) {

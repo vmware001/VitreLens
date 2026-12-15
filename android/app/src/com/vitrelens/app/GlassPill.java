@@ -21,7 +21,7 @@ final class GlassPill extends Drawable {
     static final class Group {
         private final View backdrop;
         private final ArrayList<GlassPill> pills = new ArrayList<>();
-        private Bitmap image;
+        private GlassLens.Scene image;
         private final Runnable settled = () -> {
             for (GlassPill pill : pills) {
                 if (pill.kind == Kind.OPTION && pill.host.isShown()) pill.resample();
@@ -36,7 +36,7 @@ final class GlassPill extends Drawable {
             });
         }
 
-        void update(Bitmap image) {
+        void update(GlassLens.Scene image) {
             this.image = image;
             for (GlassPill pill : pills) {
                 if (!pill.host.isShown()) {
@@ -107,9 +107,12 @@ final class GlassPill extends Drawable {
         rect.set(0, 0, b.width(), b.height());
         spotX = rect.width() * .32f;
         spotY = rect.height() * .25f;
-        glint.setShader(new RadialGradient(0, 0, rect.height() * 1.25f,
-                0xB0ECFFFF, 0x00D7FEFF, Shader.TileMode.CLAMP));
-        setMaterial();
+        if (kind != Kind.TAB) {
+            glint.setShader(new RadialGradient(0, 0, rect.height() * 1.25f,
+                    0xB0ECFFFF, 0x00D7FEFF, Shader.TileMode.CLAMP));
+        }
+        if (fill.getShader() == null) setMaterial();
+        else fitMaterial();
     }
 
     private void setMaterial() {
@@ -118,21 +121,33 @@ final class GlassPill extends Drawable {
         boolean accent = kind == Kind.PRIMARY || kind == Kind.TAB || selected;
         int[] body;
         if (kind == Kind.PRIMARY) {
-            body = new int[]{0xCDDFFFFF, 0xD57FF6EA, 0xC765DFE3, 0xC9A8FCFF};
+            body = new int[]{0x71DFFFFF, 0xD57FF6EA, 0xC765DFE3, 0x65A8FCFF};
         } else if (accent) {
-            body = new int[]{0x947DFFF4, 0xB71D8D96, 0xC20C5E72, 0xA554D6E4};
+            body = new int[]{0x497DFFF4, 0xAD1D8D96, 0xBE0C5E72, 0x4854D6E4};
         } else if (kind == Kind.FLOATING) {
             body = new int[]{0xB05B7184, 0xCB162E42, 0xD9071423, 0xB4355567};
         } else {
-            body = new int[]{0x4ACBEDFF, 0x5C163155, 0x66071D38, 0x427ED6E7};
+            body = new int[]{0x27CBEDFF, 0x81163155, 0x90071D38, 0x257ED6E7};
         }
-        fill.setShader(new LinearGradient(0, 0, 0, h, body,
+        fill.setShader(new LinearGradient(0, 0, 0, 1, body,
                 new float[]{0, .19f, .82f, 1}, Shader.TileMode.CLAMP));
         int bright = accent ? 0xFFCCFFFA : 0xF5FFFFFF;
         int soft = accent ? 0x8881FDF3 : 0x44C3E6FF;
-        rim.setShader(new LinearGradient(0, 0, w, h,
+        rim.setShader(new LinearGradient(0, 0, 1, 0,
                 new int[]{soft, bright, soft, 0x409CDAFF, soft, bright, soft},
                 new float[]{0, .12f, .34f, .50f, .66f, .88f, 1}, Shader.TileMode.CLAMP));
+        fitMaterial();
+    }
+
+    // Stretch the existing gradients with the sliding lens, without allocating new stops.
+    private void fitMaterial() {
+        float w = rect.width(), h = rect.height();
+        light.setScale(1, h);
+        fill.getShader().setLocalMatrix(light);
+        float diagonal = (float) Math.hypot(w, h);
+        light.setSinCos(h / diagonal, w / diagonal);
+        light.postScale(diagonal, diagonal);
+        rim.getShader().setLocalMatrix(light);
     }
 
     @Override public void draw(Canvas canvas) {
@@ -146,12 +161,13 @@ final class GlassPill extends Drawable {
         canvas.save();
         canvas.translate(bounds.left, bounds.top);
         if (lens.getShader() != null) {
-            lens.setAlpha(Math.round(alpha * (kind == Kind.OPTION ? .30f : .64f)));
+            optics.setLift(lift);
+            lens.setAlpha(Math.round(alpha * (kind == Kind.OPTION ? .53f : .86f)));
             canvas.drawRoundRect(rect, r, r, lens);
         }
         fill.setAlpha(alpha);
         canvas.drawRoundRect(rect, r, r, fill);
-        if (lift > 0 || focused) {
+        if (glint.getShader() != null && (lift > 0 || focused)) {
             light.setTranslate(spotX, spotY);
             glint.getShader().setLocalMatrix(light);
             glint.setAlpha(Math.round(alpha * (focused ? .36f : .37f * lift)));

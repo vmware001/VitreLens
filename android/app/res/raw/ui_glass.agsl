@@ -1,0 +1,59 @@
+// Screen-space version of glass_frag_pbr.glsl for Android's hardware Canvas.
+// Both samplers have the same window-aligned transform. All distances are in px.
+uniform shader frost;
+uniform shader detail;
+uniform float2 halfSize;
+uniform float radius;
+uniform float bevel;
+uniform float button;
+uniform float lift;
+
+half4 main(float2 p) {
+    float2 q = p - halfSize;
+    float2 side = abs(q) - halfSize + radius;
+    float2 corner = max(side, float2(0.0));
+    float len = length(corner);
+    float depth = radius - len - min(max(side.x, side.y), 0.0);
+    float2 uv = p - q * (0.035 + button * 0.075 + lift * 0.035);
+    if (depth >= bevel) return frost.eval(uv);
+
+    // bevel <= radius, so the rounded-box gradient here is radial or axial.
+    // Differentiate the watermark's sin(pi*t/2) profile analytically.
+    float t = clamp(depth / bevel, 0.0, 1.0);
+    float2 outward = sign(q) * corner / max(len, 0.001);
+    float slope = cos(1.5707963 * t) * (1.57 + button * 0.68 + lift * 0.46);
+    float3 N = normalize(float3(outward * slope, 1.0));
+    float3 incident = float3(0.0, 0.0, -1.0);
+    float3 reflected = reflect(incident, N);
+
+    // Snell refraction at three wavelengths. Exaggerate dispersion at UI scale.
+    float spread = 0.13 + button * 0.09 + lift * 0.035;
+    float ior = 1.52;
+    float thickness = bevel * (2.15 + 0.85 * button + 0.55 * lift);
+    float edge = (1.0 - t) * (1.0 - t);
+    float2 roll = -outward * edge * bevel * (0.8 + 0.45 * button);
+    float2 red = refract(incident, N, 1.0 / (ior - spread)).xy * thickness + roll * 0.94;
+    float2 green = refract(incident, N, 1.0 / ior).xy * thickness + roll;
+    float2 blue = refract(incident, N, 1.0 / (ior + spread)).xy * thickness + roll * 1.06;
+    float3 transmitted = float3(detail.eval(uv + red).r, detail.eval(uv + green).g,
+                                 detail.eval(uv + blue).b);
+    // Rough inner face fades into a polished rim. No hard seam at the bevel.
+    float polish = 1.0 - smoothstep(0.18, 1.0, t);
+    float3 glass = mix(float3(frost.eval(uv + green).rgb), transmitted, polish * (0.48 + 0.28 * button));
+
+    // Schlick Fresnel for a dielectric, reflecting the nearby scene plus two soft lights.
+    float grazing = 1.0 - N.z;
+    float f0 = (ior - 1.0) / (ior + 1.0);
+    f0 *= f0;
+    float F = f0 + (1.0 - f0) * pow(grazing, 5.0);
+    float3 mirror = float3(detail.eval(p + reflected.xy * thickness).rgb);
+    float3 key = normalize(float3(-0.45, -0.72, -0.06));
+    float3 fill = normalize(float3(0.60, 0.77, -0.24));
+    float gloss = 18.0 + 14.0 * button;
+    float spec = pow(max(dot(reflected, key), 0.0), gloss)
+               + 0.65 * pow(max(dot(reflected, fill), 0.0), gloss);
+    float sheen = max(dot(N.xy, key.xy), 0.0);
+    glass = mix(glass, mirror, min(1.0, F * 3.0) * polish);
+    glass += float3(0.88, 0.98, 1.0) * (0.85 * spec + 0.18 * sheen + 0.16 * edge);
+    return half4(clamp(glass, 0.0, 1.0), 1.0);
+}
