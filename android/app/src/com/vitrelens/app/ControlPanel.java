@@ -9,8 +9,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.content.res.ColorStateList;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -36,20 +34,23 @@ class ControlPanel {
     /** 四个选项页，同一时间只显示一个 */
     private final List<LinearLayout> pages = new ArrayList<>();
     private final List<TextView> railButtons = new ArrayList<>();
-    private LinearLayout rail;
+    private GlassTabs rail;
+    private final GlassPill.Group buttons;
     private ScrollView scroll;
     private int pageIndex = 0;
 
-    ControlPanel(Activity act, WatermarkPainter.Style st, Runnable onChange) {
+    ControlPanel(Activity act, WatermarkPainter.Style st, Runnable onChange, GlassPill.Group buttons) {
+        this.buttons = buttons;
         this.act = act;
         this.st = st;
         this.onChange = onChange;
     }
 
-    List<Runnable> build(LinearLayout rail, LinearLayout content, ScrollView scroll) {
+    List<Runnable> build(GlassTabs rail, LinearLayout content, ScrollView scroll) {
         this.rail = rail;
+        rail.bind(buttons);
         this.scroll = scroll;
-        scroll.setPadding(dp(18), dp(5), dp(18), dp(8));
+        scroll.setPadding(0, dp(5), 0, dp(8));
         rail.removeAllViews();
         content.removeAllViews();
         pages.clear();
@@ -303,9 +304,7 @@ class ControlPanel {
     private void presetRow(LinearLayout parent) {
         final android.content.SharedPreferences sp =
                 act.getSharedPreferences("vl_presets", android.content.Context.MODE_PRIVATE);
-        LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(4), 0, dp(2));
+        LinearLayout row = optionRow();
         final TextView[] chips = new TextView[3];
 
         final Runnable sync = () -> {
@@ -469,6 +468,7 @@ class ControlPanel {
     private LinearLayout page(LinearLayout content) {
         LinearLayout c = new LinearLayout(act);
         c.setOrientation(LinearLayout.VERTICAL);
+        c.setClipChildren(false);
         c.setVisibility(View.GONE);
         content.addView(c, matchWrap());
         pages.add(c);
@@ -481,6 +481,8 @@ class ControlPanel {
         t.setTextSize(14f);
         t.setGravity(Gravity.CENTER);
         t.setSingleLine();
+        t.setFocusable(true);
+        t.setShadowLayer(dp(2), 0, dp(1), 0x9928354B);
         t.setCompoundDrawablePadding(dp(5));
         t.setOnClickListener(v -> {
             if (idx != pageIndex) v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
@@ -499,14 +501,6 @@ class ControlPanel {
         });
         rail.addView(t, new LinearLayout.LayoutParams(0, dp(46), 1));
         railButtons.add(t);
-    }
-
-    private Drawable segBg() {
-        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xFFC0FFF2, 0xFF81DFEF});
-        g.setCornerRadius(dp(24));
-        g.setStroke(dp(1), 0xD9FFFFFF);
-        return g;
     }
 
     void showPage(int idx) {
@@ -539,12 +533,12 @@ class ControlPanel {
                 pg.setVisibility(View.GONE);
             }
         }
+        rail.select(i);
         for (int k = 0; k < railButtons.size(); k++) {
             boolean on = k == i;
             TextView t = railButtons.get(k);
-            t.setBackground(on ? segBg() : null);
             t.setSelected(on);
-            int ink = on ? 0xFF083146 : 0xFFE0EEFF;
+            int ink = on ? 0xFFFFFFFF : 0xFFDEECF9;
             t.setTextColor(ink);
             t.setCompoundDrawableTintList(ColorStateList.valueOf(ink));
             t.setTypeface(Typeface.create("sans-serif", on ? Typeface.BOLD : Typeface.NORMAL));
@@ -562,17 +556,24 @@ class ControlPanel {
         head.setTextSize(14f);
         head.setMinimumHeight(dp(48));
         head.setTextColor(0xCCFFFFFF);
-        head.setPadding(0, dp(14), 0, dp(6));
-        parent.addView(head, matchWrap());
+        head.setPadding(dp(16), 0, dp(16), 0);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        buttons.attach(head, GlassPill.Kind.OPTION);
+        head.setSelected(expanded);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = dp(10);
+        parent.addView(head, lp);
 
         final LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setClipChildren(false);
         box.setVisibility(expanded ? View.VISIBLE : View.GONE);
         parent.addView(box, matchWrap());
 
         head.setOnClickListener(v -> {
             boolean show = box.getVisibility() != View.VISIBLE;
             box.setVisibility(show ? View.VISIBLE : View.GONE);
+            head.setSelected(show);
             head.setText((show ? "\u25be  " : "\u25b8  ") + title);
         });
         return box;
@@ -749,9 +750,7 @@ class ControlPanel {
             for (int i = 0; i < chips.length; i++) chips[i].setSelected(i == cur);
         };
         for (int start = 0; start < options.length; start += perRow) {
-            LinearLayout row = new LinearLayout(act);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setPadding(0, start == 0 ? dp(4) : dp(6), 0, dp(2));
+            LinearLayout row = optionRow();
             int count = Math.min(perRow, options.length - start);
             for (int k = 0; k < count; k++) {
                 final int idx = start + k;
@@ -784,9 +783,7 @@ class ControlPanel {
     /** 单选的胶囊组 */
     private void segmented(LinearLayout parent, String[] options, IntGetter get,
                            IntSetter set, IntGetter current) {
-        LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(4), 0, dp(2));
+        LinearLayout row = optionRow();
         TextView[] chips = new TextView[options.length];
 
         Runnable sync = () -> {
@@ -814,9 +811,7 @@ class ControlPanel {
 
     /** 多选开关片 */
     private void chips(LinearLayout parent, String[] options, BoolArrGetter get, BoolArrSetter set) {
-        LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(4), 0, dp(2));
+        LinearLayout row = optionRow();
         TextView[] chips = new TextView[options.length];
 
         Runnable sync = () -> {
@@ -849,12 +844,21 @@ class ControlPanel {
         b.setTextSize(12.5f);
         b.setTextColor(0xF0FFFFFF);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(act.getDrawable(R.drawable.bg_btn));
+        buttons.attach(b, GlassPill.Kind.OPTION);
         b.setOnClickListener(v -> onClick.run());
         LinearLayout.LayoutParams lp = matchWrap();
         lp.height = dp(46);
         lp.topMargin = dp(10);
         parent.addView(b, lp);
+    }
+
+    private LinearLayout optionRow() {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
+        row.setPadding(0, dp(5), 0, dp(4));
+        return row;
     }
 
     private TextView chip(String text) {
@@ -864,8 +868,8 @@ class ControlPanel {
         c.setGravity(Gravity.CENTER);
         c.setTextColor(new ColorStateList(
                 new int[][]{{android.R.attr.state_selected}, {}},
-                new int[]{0xFFBFFFF6, 0xFFE2ECFA}));
-        c.setBackground(act.getDrawable(R.drawable.bg_chip));
+                new int[]{0xFFFFFFFF, 0xFFE6F3FB}));
+        buttons.attach(c, GlassPill.Kind.OPTION);
         c.setClickable(true);
         return c;
     }

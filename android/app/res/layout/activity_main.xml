@@ -26,6 +26,8 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="68dp"
+            android:clipChildren="false"
+            android:clipToPadding="false"
             android:paddingStart="6dp"
             android:paddingEnd="2dp"
             android:gravity="center_vertical">
@@ -134,6 +136,7 @@
 
                     <LinearLayout
                         android:id="@+id/hint"
+                        android:clipChildren="false"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
                         android:orientation="vertical"
@@ -167,6 +170,7 @@
                         <LinearLayout
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:clipChildren="false"
                             android:layout_marginTop="20dp">
                             <TextView
                                 android:id="@+id/pickPhotos"
@@ -279,7 +283,7 @@
                 android:layout_marginTop="12dp"
                 android:orientation="vertical">
 
-                <LinearLayout
+                <com.vitrelens.app.GlassTabs
                     android:id="@+id/rail"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -298,6 +302,9 @@
 
                     <LinearLayout
                         android:id="@+id/controls"
+                        android:clipChildren="false"
+                        android:clipToPadding="false"
+                        android:paddingHorizontal="18dp"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"

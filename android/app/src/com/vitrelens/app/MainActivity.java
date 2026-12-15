@@ -55,6 +55,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     private static final int PREVIEW_MIN = 1200;
     private static final int PREVIEW_CAP = 2000;
     private GlassCardDrawable[] panels;
+    private GlassPill.Group buttons;
     private int[] backdropPx;
     private final Paint backdropPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
@@ -201,6 +202,13 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 new GlassCardDrawable(findViewById(R.id.scroll), backdrop, 24, false),
                 new GlassCardDrawable(videoFrameBar, backdrop, 18, false)
         };
+        buttons = new GlassPill.Group(backdrop, findViewById(R.id.scroll));
+        buttons.attach(btnPick, GlassPill.Kind.CLEAR);
+        buttons.attach(btnExport, GlassPill.Kind.PRIMARY);
+        buttons.attach(findViewById(R.id.pickPhotos), GlassPill.Kind.CLEAR);
+        buttons.attach(findViewById(R.id.pickClip), GlassPill.Kind.CLEAR);
+        buttons.attach(btnPlay, GlassPill.Kind.FLOATING);
+        buttons.attach(btnDetail, GlassPill.Kind.FLOATING);
         findViewById(R.id.pickPhotos).setOnClickListener(v -> pickImage());
         findViewById(R.id.pickClip).setOnClickListener(v -> pickVideo());
         arrangeWorkspace();
@@ -306,7 +314,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         }
 
         loadCustomLogo();
-        panel = new ControlPanel(this, style, this::schedulePreview);
+        panel = new ControlPanel(this, style, this::schedulePreview, buttons);
         refreshers = panel.build(findViewById(R.id.rail), controls, findViewById(R.id.scroll));
 
         status.setText(glass == null
@@ -355,6 +363,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
     private void refreshGlass() {
         for (GlassCardDrawable pane : panels) pane.update(backdropBmp);
+        buttons.update(backdropBmp);
     }
 
     private void setReady(boolean ready) {

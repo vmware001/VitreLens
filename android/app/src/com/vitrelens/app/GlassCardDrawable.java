@@ -2,7 +2,6 @@ package com.vitrelens.app;
 
 import android.graphics.*;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import android.view.View;
 
 /** Sample the same small, frosted image as the window. No offscreen GL render or readback. */
@@ -12,15 +11,12 @@ final class GlassCardDrawable extends Drawable {
     private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
     private final float radius, density;
-    private final View host, backdrop;
+    private final GlassLens optics;
     private final boolean stage;
     private Bitmap image;
-    private Shader effect;
-    private boolean useRuntime = Build.VERSION.SDK_INT >= 33;
 
     GlassCardDrawable(View host, View backdrop, int dp, boolean stage) {
-        this.host = host;
-        this.backdrop = backdrop;
+        optics = new GlassLens(host, backdrop);
         this.stage = stage;
         density = host.getResources().getDisplayMetrics().density;
         radius = dp * density;
@@ -55,33 +51,7 @@ final class GlassCardDrawable extends Drawable {
     }
 
     private void updateLens(float w, float h) {
-        lens.setShader(null);
-        if (image == null || backdrop.getWidth() == 0 || backdrop.getHeight() == 0) return;
-
-        int[] origin = new int[2], pos = new int[2];
-        backdrop.getLocationInWindow(origin);
-        host.getLocationInWindow(pos);
-        float scale = Math.max(backdrop.getWidth() / (float) image.getWidth(),
-                backdrop.getHeight() / (float) image.getHeight());
-        float x = origin[0] - pos[0] + (backdrop.getWidth() - image.getWidth() * scale) / 2;
-        float y = origin[1] - pos[1] + (backdrop.getHeight() - image.getHeight() * scale) / 2;
-        BitmapShader sample = new BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-        Matrix transform = new Matrix();
-        transform.setScale(scale, scale);
-        transform.postTranslate(x, y);
-        sample.setLocalMatrix(transform);
-        if (useRuntime && host.isHardwareAccelerated()) {
-            try {
-                effect = Refraction.bind(effect, sample, w, h, radius, density);
-                lens.setShader(effect);
-                return;
-            } catch (IllegalArgumentException ignored) {
-                useRuntime = false; // Driver rejected the effect. Use the magnified glass below.
-            }
-        }
-        transform.postScale(1.08f, 1.08f, w / 2, h / 2);
-        sample.setLocalMatrix(transform);
-        lens.setShader(sample);
+        lens.setShader(optics.bind(image, 0, 0, w, h, radius, false));
     }
 
     @Override public void draw(Canvas canvas) {
@@ -104,31 +74,6 @@ final class GlassCardDrawable extends Drawable {
         invalidateSelf();
     }
     @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-
-    /** Keep API 33 classes isolated from the Android 10–12 verifier. */
-    private static final class Refraction {
-        private static final String SOURCE =
-                "uniform shader source; uniform float2 halfSize; uniform float radius; uniform float bevel;"
-              + "half4 main(float2 p) {"
-              + "  float2 q = p - halfSize;"
-              + "  float2 d = abs(q) - halfSize + radius;"
-              + "  float2 v = max(d, float2(0));"
-              + "  float dist = radius - length(v) - min(max(d.x,d.y), 0.0);"
-              + "  float edge = 1.0 - smoothstep(0.0, bevel, dist);"
-              + "  float2 n = sign(q) * v / max(length(v), 0.01);"
-              + "  half4 bg = source.eval(p - q * 0.04 - n * edge * bevel * 1.6);"
-              + "  float light = max(dot(n, float2(-0.55,-0.83)), 0.0);"
-              + "  return mix(bg, half4(0.81,0.98,1,1), half(edge*(0.08+0.26*light)));"
-              + "}";
-        static Shader bind(Shader previous, Shader image, float w, float h, float r, float density) {
-            RuntimeShader fx = previous == null ? new RuntimeShader(SOURCE) : (RuntimeShader) previous;
-            fx.setInputShader("source", image);
-            fx.setFloatUniform("halfSize", w / 2, h / 2);
-            fx.setFloatUniform("radius", Math.min(r, Math.min(w, h) / 2));
-            fx.setFloatUniform("bevel", 7 * density);
-            return fx;
-        }
-    }
 
     /** Low-resolution launch artwork shared by every pane. */
     static Bitmap aurora() {
