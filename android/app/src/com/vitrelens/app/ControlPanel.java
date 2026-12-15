@@ -11,7 +11,7 @@ import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
+import android.content.res.ColorStateList;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -33,11 +33,10 @@ class ControlPanel {
     private final WatermarkPainter.Style st;
     private final Runnable onChange;
     private final List<Runnable> refreshers = new ArrayList<>();
-    /** 右侧的四个选项页，同一时间只显示一个 */
+    /** 四个选项页，同一时间只显示一个 */
     private final List<LinearLayout> pages = new ArrayList<>();
     private final List<TextView> railButtons = new ArrayList<>();
     private LinearLayout rail;
-    private LinearLayout railPill;
     private ScrollView scroll;
     private int pageIndex = 0;
 
@@ -50,10 +49,7 @@ class ControlPanel {
     List<Runnable> build(LinearLayout rail, LinearLayout content, ScrollView scroll) {
         this.rail = rail;
         this.scroll = scroll;
-        // 玻璃面板挂在滚动区上（不是内容上），这样滚动时面板固定、只有选项在动
-        scroll.setBackground(new GlassCardDrawable(dp(22), 0x2BFFFFFF));
-        scroll.setClipToOutline(true);
-        scroll.setPadding(dp(14), dp(12), dp(14), dp(16));
+        scroll.setPadding(dp(18), dp(5), dp(18), dp(8));
         rail.removeAllViews();
         content.removeAllViews();
         pages.clear();
@@ -62,10 +58,10 @@ class ControlPanel {
 
         // ── 01 水印内容
         LinearLayout c1 = page(content);
-        textRow(c1, "相机名称", () -> st.name, s -> st.name = s, "OPPO Find X9 Ultra");
+        textRow(c1, "相机名称", () -> st.name, s -> st.name = s, "自动读取相机型号，也可手动填写");
         textRow(c1, "副标题", () -> st.subtitle, s -> st.subtitle = s, "选填，留空则不显示");
         textRow(c1, "拍摄参数", () -> st.params, s -> st.params = s, "23mm ƒ/1.8 1/287s ISO50");
-        textRow(c1, "时间 / 地点", () -> st.meta, s -> st.meta = s, "2026.10.26 12:06:26");
+        textRow(c1, "时间 / 地点", () -> st.meta, s -> st.meta = s, "拍摄时间和地点");
 
         label(c1, "相机品牌 Logo");
         segmentedWrap(c1, new String[]{"无", "徕卡", "哈苏", "哈苏H", "蔡司", "理光", "苹果", "自定义"},
@@ -227,7 +223,7 @@ class ControlPanel {
                 () -> new boolean[]{keepOriginalVideo},
                 (i, on) -> keepOriginalVideo = on);
         hint(c4, "开启后只尝试硬件与 CPU 软件编解码，绝不降低分辨率；"
-                + "关闭时硬件失败后直接降到 1280 / 864，避免额外等待 CPU 尝试。");
+                + "关闭时硬件失败后会尝试 1920 / 1280 / 864，避免额外等待 CPU 尝试。");
         final android.content.SharedPreferences videoPrefs =
                 act.getSharedPreferences("vl_video", android.content.Context.MODE_PRIVATE);
         chips(c4, new String[]{"SurfaceTexture 解码（实验）"},
@@ -243,16 +239,9 @@ class ControlPanel {
         hint(c4, "实测 OPPO 实况照片的视频取景约为照片的 94%（贴着底边裁），"
                 + "所以视频里的水印默认上移 2%、宽度收到 95%。不满意可自己微调。");
 
-        // 左侧竖排按钮：整列做成一颗玻璃胶囊，里面的段被选中时高亮
-        railPill = new LinearLayout(act);
-        railPill.setOrientation(LinearLayout.VERTICAL);
-        railPill.setPadding(dp(4), dp(4), dp(4), dp(4));
-        railPill.setBackground(new GlassCardDrawable(dp(22), 0x3DFFFFFF));
-        rail.addView(railPill, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        String[] names = {"内容", "版式", "玻璃", "导出"};
-        for (int i = 0; i < names.length; i++) railButton(names[i], i);
+        String[] names = {"内容", "版式", "玻璃", "视频"};
+        int[] icons = {R.drawable.ic_text, R.drawable.ic_layout, R.drawable.ic_glass, R.drawable.ic_tune};
+        for (int i = 0; i < names.length; i++) railButton(names[i], icons[i], i);
         showPage(0);
 
         return refreshers;
@@ -371,7 +360,7 @@ class ControlPanel {
                 return true;
             });
             chips[i] = c;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
             if (i > 0) lp.leftMargin = dp(6);
             row.addView(c, lp);
         }
@@ -477,10 +466,6 @@ class ControlPanel {
 
     /* ── 构件 ── */
 
-    /**
-     * 一页选项 = 一张玻璃卡片。分区名字交给左边的按钮，卡片里不再重复标题。
-     * 默认隐藏，由 showPage() 控制显示哪一个。
-     */
     private LinearLayout page(LinearLayout content) {
         LinearLayout c = new LinearLayout(act);
         c.setOrientation(LinearLayout.VERTICAL);
@@ -490,32 +475,40 @@ class ControlPanel {
         return c;
     }
 
-    /** 左栏胶囊里的一段 */
-    private void railButton(String label, final int idx) {
+    private void railButton(String label, int icon, int idx) {
         TextView t = new TextView(act);
         t.setText(label);
-        t.setTextSize(12.5f);
+        t.setTextSize(14f);
         t.setGravity(Gravity.CENTER);
-        t.setTextColor(0x8AFFFFFF);
-        t.setClickable(true);
-        t.setOnClickListener(v -> showPage(idx));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(46));
-        if (idx > 0) lp.topMargin = dp(4);
-        railPill.addView(t, lp);
+        t.setSingleLine();
+        t.setCompoundDrawablePadding(dp(5));
+        t.setOnClickListener(v -> {
+            if (idx != pageIndex) v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+            showPage(idx);
+        });
+        // Keep the icon and title centered as a pair. Narrow windows keep just the label.
+        t.addOnLayoutChangeListener((view, l, top, r, b, ol, ot, or, ob) -> {
+            int space = r - l - (int) Math.ceil(t.getPaint().measureText(label));
+            int extra = dp(22);
+            boolean show = space >= extra + dp(6);
+            if (show != (t.getCompoundDrawables()[0] != null)) {
+                t.setCompoundDrawablesWithIntrinsicBounds(show ? icon : 0, 0, 0, 0);
+            }
+            int pad = show ? (space - extra) / 2 : 0;
+            t.setPadding(pad, 0, pad, 0);
+        });
+        rail.addView(t, new LinearLayout.LayoutParams(0, dp(46), 1));
         railButtons.add(t);
     }
 
-    /** 选中段的底：上亮下暗的白，模拟玻璃被按下去那一块 */
     private Drawable segBg() {
-        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x99FFFFFF, 0x59FFFFFF});
-        g.setShape(GradientDrawable.RECTANGLE);
-        g.setCornerRadius(dp(18));
-        g.setStroke(Math.max(1, Math.round(dp(0.8f))), 0xB3FFFFFF);
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFFC0FFF2, 0xFF81DFEF});
+        g.setCornerRadius(dp(24));
+        g.setStroke(dp(1), 0xD9FFFFFF);
         return g;
     }
 
-    /** 切换右侧显示的选项组 */
     void showPage(int idx) {
         if (pages.isEmpty()) return;
         int i = Math.max(0, Math.min(pages.size() - 1, idx));
@@ -550,7 +543,10 @@ class ControlPanel {
             boolean on = k == i;
             TextView t = railButtons.get(k);
             t.setBackground(on ? segBg() : null);
-            t.setTextColor(on ? 0xFF1A1A1A : 0x8AFFFFFF);
+            t.setSelected(on);
+            int ink = on ? 0xFF083146 : 0xFFE0EEFF;
+            t.setTextColor(ink);
+            t.setCompoundDrawableTintList(ColorStateList.valueOf(ink));
             t.setTypeface(Typeface.create("sans-serif", on ? Typeface.BOLD : Typeface.NORMAL));
         }
         if (scroll != null) scroll.scrollTo(0, 0);
@@ -563,7 +559,8 @@ class ControlPanel {
     private LinearLayout fold(LinearLayout parent, String title, boolean expanded) {
         final TextView head = new TextView(act);
         head.setText((expanded ? "\u25be  " : "\u25b8  ") + title);
-        head.setTextSize(11.5f);
+        head.setTextSize(14f);
+        head.setMinimumHeight(dp(48));
         head.setTextColor(0xCCFFFFFF);
         head.setPadding(0, dp(14), 0, dp(6));
         parent.addView(head, matchWrap());
@@ -594,8 +591,8 @@ class ControlPanel {
         row.addView(swatch, slp);
 
         final TextView info = new TextView(act);
-        info.setTextSize(11.5f);
-        info.setTextColor(0xB3FFFFFF);
+        info.setTextSize(13f);
+        info.setTextColor(0xFFE1EDFF);
         row.addView(info, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -651,17 +648,17 @@ class ControlPanel {
     private void label(LinearLayout parent, String text) {
         TextView v = new TextView(act);
         v.setText(text);
-        v.setTextSize(11.5f);
-        v.setTextColor(0xB3FFFFFF);
-        v.setPadding(0, dp(12), 0, dp(4));
+        v.setTextSize(13f);
+        v.setTextColor(0xFFE1EDFF);
+        v.setPadding(dp(2), dp(12), 0, dp(6));
         parent.addView(v, matchWrap());
     }
 
     private void hint(LinearLayout parent, String text) {
         TextView v = new TextView(act);
         v.setText(text);
-        v.setTextSize(10.5f);
-        v.setTextColor(0x70FFFFFF);
+        v.setTextSize(12f);
+        v.setTextColor(0xFFB6C8DE);
         v.setPadding(0, dp(6), 0, dp(2));
         parent.addView(v, matchWrap());
     }
@@ -672,14 +669,15 @@ class ControlPanel {
         EditText e = new EditText(act);
         e.setText(getter.get() == null ? "" : getter.get());
         e.setHint(hintText);
-        e.setTextSize(13);
+        e.setTextSize(15);
+        e.setContentDescription(labelText);
         e.setTextColor(0xF2FFFFFF);
-        e.setHintTextColor(0x50FFFFFF);
+        e.setHintTextColor(0xFF92A9C1);
         e.setBackground(act.getDrawable(R.drawable.bg_glass_field));
         e.setPadding(dp(12), 0, dp(12), 0);
         e.setSingleLine(true);
         LinearLayout.LayoutParams lp = matchWrap();
-        lp.height = dp(42);
+        lp.height = dp(48);
         e.addTextChangedListener(new Watcher(setter, onChange));
         parent.addView(e, lp);
         refreshers.add(() -> {
@@ -699,25 +697,27 @@ class ControlPanel {
         head.setPadding(0, dp(12), 0, 0);
         TextView l = new TextView(act);
         l.setText(labelText);
-        l.setTextSize(11.5f);
-        l.setTextColor(0xB3FFFFFF);
+        l.setTextSize(13f);
+        l.setTextColor(0xFFE1EDFF);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         head.addView(l, llp);
         TextView val = new TextView(act);
-        val.setTextSize(11.5f);
-        val.setTextColor(0xF0FFFFFF);
+        val.setTextSize(13f);
+        val.setTextColor(0xFF95F5ED);
         val.setTypeface(Typeface.create("monospace", Typeface.NORMAL));
         head.addView(val);
         parent.addView(head, matchWrap());
 
         SeekBar bar = new SeekBar(act);
+        bar.setContentDescription(labelText);
         bar.setMax(span);
+        bar.setMaxHeight(dp(4));
         bar.setProgressDrawable(act.getDrawable(R.drawable.seek_track));
         bar.setThumb(act.getDrawable(R.drawable.seek_thumb));
         bar.setSplitTrack(false);
         bar.setPadding(dp(13), 0, dp(13), 0);
         LinearLayout.LayoutParams blp = matchWrap();
-        blp.height = dp(36);
+        blp.height = dp(42);
         parent.addView(bar, blp);
 
         final Runnable sync = () -> {
@@ -764,14 +764,14 @@ class ControlPanel {
                     });
                 }
                 chips[idx] = c;
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
                 if (k > 0) lp.leftMargin = dp(6);
                 row.addView(c, lp);
             }
             // 最后一行不足 4 个时补空位，保持列宽一致
             for (int k = count; k < perRow; k++) {
                 View spacer = new View(act);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
                 if (k > 0) lp.leftMargin = dp(6);
                 row.addView(spacer, lp);
             }
@@ -803,7 +803,7 @@ class ControlPanel {
                 onChange.run();
             });
             chips[i] = c;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
             if (i > 0) lp.leftMargin = dp(6);
             row.addView(c, lp);
         }
@@ -834,7 +834,7 @@ class ControlPanel {
                 onChange.run();
             });
             chips[i] = c;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
             if (i > 0) lp.leftMargin = dp(6);
             row.addView(c, lp);
         }
@@ -852,7 +852,7 @@ class ControlPanel {
         b.setBackground(act.getDrawable(R.drawable.bg_btn));
         b.setOnClickListener(v -> onClick.run());
         LinearLayout.LayoutParams lp = matchWrap();
-        lp.height = dp(40);
+        lp.height = dp(46);
         lp.topMargin = dp(10);
         parent.addView(b, lp);
     }
@@ -860,9 +860,11 @@ class ControlPanel {
     private TextView chip(String text) {
         TextView c = new TextView(act);
         c.setText(text);
-        c.setTextSize(12f);
+        c.setTextSize(13f);
         c.setGravity(Gravity.CENTER);
-        c.setTextColor(0xE6FFFFFF);
+        c.setTextColor(new ColorStateList(
+                new int[][]{{android.R.attr.state_selected}, {}},
+                new int[]{0xFFBFFFF6, 0xFFE2ECFA}));
         c.setBackground(act.getDrawable(R.drawable.bg_chip));
         c.setClickable(true);
         return c;

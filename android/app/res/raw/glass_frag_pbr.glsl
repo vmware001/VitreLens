@@ -110,13 +110,23 @@ vec3 sampleTransmission(vec2 uv, vec2 offPx, float roughEff) {
 }
 
 void main() {
+#ifdef BITMAP_READBACK
+    vec2 p = gl_FragCoord.xy;
+#else
     vec2 p = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+#endif
     vec2 uv = p / u_res;
     vec3 photo = texture2D(u_photo, uv).rgb;
 
     vec2 half_ = u_panel.zw * 0.5;
     vec2 c = u_panel.xy + half_;
     vec2 q = p - c;
+    // Outside the panel and its shadow, video frames only need the original texel.
+    // Shadow offset is 6 units and sigma is 12. At 6 sigma the tail is below 1/255.
+    if (any(greaterThan(abs(q) - half_, vec2(max(2.0, 78.0 * u_scale))))) {
+        gl_FragColor = vec4(photo, 1.0);
+        return;
+    }
     float sdf = sdRoundBox(q, half_, u_radius);
     float mask = 1.0 - smoothstep(-1.0, 1.0, sdf);
 

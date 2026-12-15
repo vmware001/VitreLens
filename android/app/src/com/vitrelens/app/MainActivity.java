@@ -23,7 +23,6 @@ import android.provider.MediaStore;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
 import android.media.MediaPlayer;
 import android.view.Surface;
 import android.view.TextureView;
@@ -55,18 +54,12 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     // 2000 在 1080p 手机上相当于 2× 过采样，逐帧合成/拖动要白付一倍以上像素。
     private static final int PREVIEW_MIN = 1200;
     private static final int PREVIEW_CAP = 2000;
-    /** UI 玻璃在视频帧预览里的重算间隔（ms）：逐帧重算两块面板的 GL 会把拖动拖垮 */
-    private static final long UI_GLASS_INTERVAL_MS = 120;
-    /** 背景图按 1/N 分辨率生成：背景本来就要模糊，降采样省 4 倍像素 */
-    private static final int BACKDROP_SCALE_DOWN = 2;
-    /** 调试用：打印视频帧预览各阶段耗时（正常构建保持关闭） */
-    private static final boolean SCRUB_TIMING = false;
-    private long lastUiGlassMs;
-    /** makeBackdrop 的 centerCrop 中间结果与像素缓冲复用 */
-    private Bitmap backdropScaled;
+    private GlassCardDrawable[] panels;
     private int[] backdropPx;
     private final Paint backdropPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final Rect backdropRect = new Rect();
+    private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
+    private volatile int albumId, loadId;
+    private int selectedThumb = -1;
 
     private ImageView preview, backdrop;
     /** 选中的照片列表（支持多选）；只有一个时缩略图条隐藏 */
@@ -77,15 +70,10 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     private boolean logoBatchGlobalApplied;
     private HorizontalScrollView filmRow;
     private LinearLayout filmstrip;
-    /** 批量导出用：这一张处理完后要做什么 */
-    /** 批量导出：这一张加载完之后要做的事 */
-    private Runnable afterLoad;
-    /**
-     * 已 centerCrop 到整屏、并统一做过一次高斯的背景。
-     * 背景 ImageView 和两块液态玻璃面板共用这一张，保证模糊程度完全一致。
-     */
+    private boolean batching;
     private Bitmap backdropBmp;
-    private TextView hint, status, sizeInfo, btnPick, btnExport, btnDetail;
+    private View hint;
+    private TextView status, sizeInfo, btnPick, btnExport, btnDetail;
     private boolean detailMode;
     private float closeUpPan = 0.5f;
     private String versionName = "1.0";
@@ -111,20 +99,18 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
     private Uri srcUri;
     private Meta meta;
-    private Bitmap photo;        // 全尺寸可变工作位图
     private int photoW, photoH;
     private int srcW, srcH;
     private Bitmap previewBase;
 
     /* 普通视频模式：帧滑块只解码当前帧，导出时才处理整段视频 */
-    private Uri videoUri;
     private VideoClip videoClip;
     private Bitmap videoRawFrame;
     private int videoRawIndex = -1;
     private int videoFrameIndex;
-    private int videoPreviewSeq;
-    private final Runnable videoFrameTask = () -> renderVideoPreview(true);
-    private final Runnable videoStyleTask = () -> renderVideoPreview(false);
+    private volatile int videoPreviewSeq;
+    private int backdropIndex = -1;
+    private final Runnable videoFrameTask = this::renderVideoPreview;
     private LinearLayout videoFrameBar;
     private SeekBar videoFrameSeek;
     private TextView videoFrameLabel;
@@ -177,6 +163,8 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
             }
             if (detailMode && lastComposed != null) {
                 updateCloseUp();
+            } else if (lastComposed != null) {
+                preview.setImageBitmap(lastComposed);
             } else {
                 schedulePreview();
             }
@@ -207,13 +195,27 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         });
         controls = findViewById(R.id.controls);
 
-        // 预览卡片也用同一套液态玻璃背景
-        findViewById(R.id.stage).setBackground(
-                new GlassCardDrawable(getResources().getDisplayMetrics().density * 22f, 0x2BFFFFFF));
+        panels = new GlassCardDrawable[]{
+                new GlassCardDrawable(findViewById(R.id.stage), backdrop, 26, true),
+                new GlassCardDrawable(findViewById(R.id.rail), backdrop, 30, false),
+                new GlassCardDrawable(findViewById(R.id.scroll), backdrop, 24, false),
+                new GlassCardDrawable(videoFrameBar, backdrop, 18, false)
+        };
+        findViewById(R.id.pickPhotos).setOnClickListener(v -> pickImage());
+        findViewById(R.id.pickClip).setOnClickListener(v -> pickVideo());
+        arrangeWorkspace();
+        setBackdrop(GlassCardDrawable.aurora());
+        btnExport.setAlpha(.48f);
+        btnExport.setOnClickListener(v -> export());
+        btnExport.setEnabled(false);
+        View stage = findViewById(R.id.stage);
+        View emblem = findViewById(R.id.emblem);
+        stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
+                emblem.setVisibility(b - t >= dp(204) ? View.VISIBLE : View.GONE));
 
         // 在预览上拖动：玻璃被「拉」出形变，松手弹回 —— 水印本身不会真的移动
         findViewById(R.id.stage).setOnTouchListener((v, e) -> {
-            if (previewBase == null) return false;
+            if (previewBase == null || videoClip != null) return false;
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     jellyDownX = e.getX();
@@ -258,8 +260,6 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                     return false;
             }
         });
-        btnExport.setEnabled(false);
-
         try {
             versionName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Throwable ignored) {
@@ -275,7 +275,6 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         });
 
         btnPick.setOnClickListener(v -> pickSource());
-        btnExport.setOnClickListener(v -> export());
 
         try {
             glass = new GlassRenderer(this);
@@ -312,7 +311,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
         status.setText(glass == null
                 ? "液态玻璃初始化失败（" + glError + "），导出将只含水印文字"
-                : "支持 JPG / PNG / HEIC / MP4；照片保留元数据，视频可逐帧预览并导出");
+                : "支持 JPG、PNG、HEIC、实况照片和 MP4 视频");
 
         handleIncoming(getIntent());
 
@@ -322,40 +321,66 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         }
     }
 
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        arrangeWorkspace();
+    }
+
+    private void arrangeWorkspace() {
+        android.content.res.Configuration config = getResources().getConfiguration();
+        boolean wide = config.screenWidthDp >= 620 && config.screenWidthDp > config.screenHeightDp;
+        LinearLayout root = findViewById(R.id.workspace);
+        root.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        for (int id : new int[]{R.id.mediaColumn, R.id.editor}) {
+            View column = findViewById(id);
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) column.getLayoutParams();
+            lp.width = wide ? 0 : LinearLayout.LayoutParams.MATCH_PARENT;
+            lp.height = wide ? LinearLayout.LayoutParams.MATCH_PARENT : 0;
+            lp.topMargin = !wide && id == R.id.editor ? dp(12) : 0;
+            lp.setMarginStart(wide && id == R.id.editor ? dp(12) : 0);
+            column.setLayoutParams(lp);
+        }
+        root.post(() -> {
+            refreshGlass();
+            if (videoPlaying) syncVideoTransform();
+            if (detailMode) updateCloseUp();
+        });
+    }
+
+    private void setBackdrop(Bitmap bg) {
+        backdropBmp = bg;
+        backdrop.setImageBitmap(bg);
+        refreshGlass();
+    }
+
+    private void refreshGlass() {
+        for (GlassCardDrawable pane : panels) pane.update(backdropBmp);
+    }
+
+    private void setReady(boolean ready) {
+        hint.setVisibility(ready ? View.GONE : View.VISIBLE);
+        btnDetail.setVisibility(ready ? View.VISIBLE : View.GONE);
+        btnExport.setEnabled(ready && !batching);
+        btnExport.setAlpha(btnExport.isEnabled() ? 1f : .48f);
+    }
+
     @Override
     protected void onDestroy() {
-        super.onDestroy();
-        // 先让渲染线程把 EGL 与 GL 资源还回去，再关队列。
-        // 之前直接 shutdownNow()，GlassRenderer 没有 release()，每重建一次 Activity
-        // 就漏一整套 EGL 上下文（切换深色模式、旋转都会触发重建）。
-        if (glass != null) {
-            try {
-                glQueue.execute(glass::release);
-            } catch (Throwable ignored) {
-            }
-        }
+        loadId++;
+        albumId++;
+        previewSeq++;
+        videoPreviewSeq++;
+        ui.removeCallbacksAndMessages(null);
+        thumbnails.shutdownNow();
+        stopVideo();
+        // Release only after any in-flight render. Never block the main thread on a codec.
+        glQueue.execute(() -> {
+            VideoFrameDecoder.close();
+            if (composer != null) composer.release();
+            if (glass != null) glass.release();
+        });
         glQueue.shutdown();
-        try {
-            glQueue.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
-        recycleQuietly(lastComposed);
-        recycleQuietly(cropBuf);
-        recycleQuietly(previewBase);
-        recycleQuietly(videoRawFrame);
-        recycleQuietly(photo);
-        recycleQuietly(backdropBmp);
-        recycleQuietly(backdropScaled);
-        backdropBmp = null;
-        backdropScaled = null;
-        backdropPx = null;
-        lastComposed = null;
-        cropBuf = null;
-        previewBase = null;
-        photo = null;
-        VideoFrameDecoder.close();
-        if (composer != null) composer.release();
+        super.onDestroy();
     }
 
     private static void recycleQuietly(Bitmap b) {
@@ -927,19 +952,25 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         return Math.max(12L * 1000 * 1000, Math.min(pixels, 56L * 1000 * 1000));
     }
 
-    private boolean dirty;
     private boolean decodedUpright = true;
 
     /** 多选时在预览下方显示缩略图条，点一张就切过去 */
     private void buildFilmstrip() {
         if (filmstrip == null || filmRow == null) return;
-        filmstrip.removeAllViews();
         if (photoUris.size() <= 1) {
             filmRow.setVisibility(View.GONE);
             return;
         }
         filmRow.setVisibility(View.VISIBLE);
-        for (int i = 0; i < photoUris.size(); i++) {
+        if (selectedThumb >= 0 && selectedThumb < filmstrip.getChildCount()
+                && selectedThumb != photoIndex) {
+            filmstrip.getChildAt(selectedThumb).setBackground(thumbBg(false));
+        }
+        if (photoIndex < filmstrip.getChildCount() && photoIndex >= 0) {
+            filmstrip.getChildAt(photoIndex).setBackground(thumbBg(true));
+        }
+        selectedThumb = photoIndex;
+        for (int i = filmstrip.getChildCount(); i < photoUris.size(); i++) {
             final int idx = i;
             // 边框画在外层容器上：直接画在 ImageView 上会被 clipToOutline 裁掉一半
             FrameLayout box = new FrameLayout(this);
@@ -964,7 +995,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         // 让当前选中那张可见
         final int cur = photoIndex;
         filmRow.post(() -> {
-            if (cur < filmstrip.getChildCount()) {
+            if (cur >= 0 && cur < filmstrip.getChildCount()) {
                 filmRow.smoothScrollTo(filmstrip.getChildAt(cur).getLeft() - dp(24), 0);
             }
         });
@@ -975,31 +1006,33 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
         g.setCornerRadius(dp(10));
         g.setColor(0x33FFFFFF);
-        g.setStroke(on ? dp(2) : 1, on ? 0xFFFFFFFF : 0x33FFFFFF);
+        g.setStroke(on ? dp(2) : 1, on ? 0xFF8DF8E8 : 0x33FFFFFF);
         return g;
     }
 
     private void loadThumb(ImageView iv, Uri uri) {
-        new Thread(() -> {
+        int id = albumId;
+        thumbnails.execute(() -> {
+            if (id != albumId) return;
             Bitmap b = null;
             try {
                 b = getContentResolver().loadThumbnail(uri, new android.util.Size(132, 132), null);
-            } catch (Throwable ignored) {
-                // file:// 之类的 URI 没有缩略图接口，自己解一张小图
-            }
-            if (b == null) {
+            } catch (Exception ignored) { }
+            if (b == null && id == albumId) {
                 try {
-                    BitmapFactory.Options o = new BitmapFactory.Options();
-                    o.inSampleSize = 8;
-                    InputStream in = getContentResolver().openInputStream(uri);
-                    b = BitmapFactory.decodeStream(in, null, o);
-                    if (in != null) in.close();
-                } catch (Throwable ignored) {
-                }
+                    b = ImageDecoder.decodeBitmap(ImageDecoder.createSource(getContentResolver(), uri),
+                            (decoder, info, source) -> {
+                                android.util.Size size = info.getSize();
+                                int[] dims = ImageSize.fit(size.getWidth(), size.getHeight(), 132, Long.MAX_VALUE);
+                                decoder.setTargetSize(dims[0], dims[1]);
+                            });
+                } catch (Exception ignored) { }
             }
-            final Bitmap bb = b;
-            if (bb != null) ui.post(() -> iv.setImageBitmap(bb));
-        }).start();
+            final Bitmap thumb = b;
+            if (thumb != null) ui.post(() -> {
+                if (id == albumId) iv.setImageBitmap(thumb);
+            });
+        });
     }
 
     private static class LogoChoice {
@@ -1031,6 +1064,10 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     }
 
     private void resetPhotoLogoBatch() {
+        albumId++;
+        selectedThumb = -1;
+        filmstrip.removeAllViews();
+        filmRow.setVisibility(View.GONE);
         logoChoices.clear();
         logoBatchGlobalApplied = false;
     }
@@ -1043,7 +1080,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
     private void saveCurrentLogoChoice() {
         String key = currentPhotoKey();
-        if (photoUris.size() > 1 && key != null) {
+        if (photoUris.size() > 1 && key != null && key.equals(String.valueOf(srcUri))) {
             logoChoices.put(key, LogoChoice.from(style));
         }
     }
@@ -1092,7 +1129,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     }
 
     private void switchTo(int idx) {
-        if (idx < 0 || idx >= photoUris.size() || idx == photoIndex) return;
+        if (batching || idx < 0 || idx >= photoUris.size() || (idx == photoIndex && srcUri != null)) return;
         saveCurrentLogoChoice();
         photoIndex = idx;
         loadImage(photoUris.get(idx), true);
@@ -1119,69 +1156,78 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
     /* ── 普通视频：选择精确帧预览，整段导出 ── */
 
-    private void clearVideoMode() {
+    private int beginLoad() {
+        stopVideo();
+        previewSeq++;
         videoPreviewSeq++;
-        videoUri = null;
-        videoClip = null;
-        videoRawIndex = -1;
-        videoFrameIndex = 0;
-        videoRawFrame = null;
-        // 解码器的复用缓冲由 VideoFrameDecoder.close() 统一回收（排在 GL 队列上，
-        // 避免和正在进行的合成抢同一张位图）。
-        glQueue.execute(VideoFrameDecoder::close);
-        if (videoFrameBar != null) videoFrameBar.setVisibility(View.GONE);
+        ui.removeCallbacks(previewTask);
         ui.removeCallbacks(videoFrameTask);
-        ui.removeCallbacks(videoStyleTask);
+        ui.removeCallbacks(jellyLongPress);
+        ui.removeCallbacks(jellyTick);
+        jellyRunning = jellyActive = false;
+        jellyX = jellyY = jellyP = jellyVX = jellyVY = jellyPV = jellyTX = jellyTY = jellyPT = 0;
+        if (videoClip != null) glQueue.execute(() -> {
+            videoRawFrame = null;
+            videoRawIndex = -1;
+            VideoFrameDecoder.close();
+        });
+        videoClip = null;
+        backdropIndex = -1;
+        videoFrameBar.setVisibility(View.GONE);
+        btnPlay.setVisibility(View.GONE);
+        preview.setImageDrawable(null);
+        previewBase = lastComposed = null;
+        srcUri = null;
+        meta = null;
+        setReady(false);
+        hint.setVisibility(View.GONE);
+        return ++loadId;
     }
 
     private void loadVideo(Uri uri) {
-        stopVideo();
-        clearVideoMode();
+        int id = beginLoad();
         photoUris.clear();
         resetPhotoLogoBatch();
-        if (filmRow != null) filmRow.setVisibility(View.GONE);
-        recycleQuietly(photo);
-        photo = null;
-        meta = null;
-        videoUri = uri;
-        btnPlay.setVisibility(View.GONE);
-        hint.setVisibility(View.GONE);
-        btnExport.setEnabled(false);
         sizeInfo.setText("读取视频…");
         ProgressDialog pd = ProgressDialog.show(this, "", "读取视频…", true, false);
-        new Thread(() -> {
+        // Serialize overwriting the clip cache with closing its previous decoder.
+        glQueue.execute(() -> {
             try {
                 final VideoClip clip = VideoClip.open(this, uri,
                         new File(getCacheDir(), "vl_input_video.mp4"));
-                runOnUiThread(() -> {
-                    if (pd.isShowing()) pd.dismiss();
+                ui.post(() -> {
+                    if (isDestroyed()) return;
+                    pd.dismiss();
+                    if (id != loadId) return;
                     videoClip = clip;
                     videoFrameIndex = 0;
                     videoFrameSeek.setMax(clip.frameCount - 1);
                     videoFrameSeek.setProgress(0);
                     videoFrameBar.setVisibility(View.VISIBLE);
                     sizeInfo.setText(clip.width + " × " + clip.height + " · "
-                            + clip.frameCount + " 帧 · " + formatVideoTime(clip.durationUs));
-                    status.setText("拖动帧滑块精确预览；导出会对整段视频逐帧添加同款液态玻璃水印");
-                    btnExport.setEnabled(true);
+                            + clip.frameCount + " 帧");
+                    status.setText("拖动时间轴预览单帧，导出时会处理整段视频");
+                    setReady(true);
                     updateVideoFrameLabel();
-                    renderVideoPreview(true);
+                    renderVideoPreview();
                 });
             } catch (Throwable t) {
-                final String msg = String.valueOf(t.getMessage());
-                runOnUiThread(() -> {
-                    if (pd.isShowing()) pd.dismiss();
+                ui.post(() -> {
+                    if (isDestroyed()) return;
+                    pd.dismiss();
+                    if (id != loadId) return;
+                    setReady(false);
                     sizeInfo.setText("视频读取失败");
-                    toast("读取视频失败：" + msg);
+                    toast("读取视频失败：" + t.getMessage());
                 });
             }
-        }).start();
+        });
     }
 
     private void scheduleVideoFrame() {
+        videoPreviewSeq++;
         ui.removeCallbacks(videoFrameTask);
-        // 拖动过程中只做短防抖；松手会立即执行。每次只解码一帧，不启动整段转码。
-        ui.postDelayed(videoFrameTask, 160);
+        ui.postDelayed(videoFrameTask, 90);
     }
 
     @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
@@ -1213,73 +1259,60 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 ms / 60000, (ms / 1000) % 60, ms % 1000);
     }
 
-    private void renderVideoPreview(final boolean decodeFrame) {
+    private void renderVideoPreview() {
         final VideoClip clip = videoClip;
         if (clip == null) return;
         final int index = videoFrameIndex;
         final int seq = ++videoPreviewSeq;
+        final int limit = previewMax();
+        final boolean updateBackground = backdropIndex != index;
         final WatermarkPainter.Style st = style.copy();
         glQueue.execute(() -> {
-            Bitmap out = null, bg = null;
-            long t0 = System.nanoTime(), tDecode = 0, tCompose = 0, tBackdrop = 0;
+            if (seq != videoPreviewSeq) return;
             try {
-                if (decodeFrame || videoRawFrame == null || videoRawIndex != index) {
-                    Bitmap fresh = clip.frameAt(clip.timeUsForFrame(index), previewMax());
-                    // VideoFrameDecoder 内部只保留两张复用位图，旧帧可能正是它的另一只槽，
-                    // 这里不能 recycle（否则下一次解码又要重新分配）。
-                    videoRawFrame = fresh;
+                if (videoRawFrame == null || videoRawIndex != index) {
+                    // The decoder owns this buffer and may reuse it even on a failed seek.
+                    videoRawFrame = null;
+                    videoRawFrame = clip.frameAt(clip.timeUsForFrame(index), limit);
                     videoRawIndex = index;
-                    tDecode = System.nanoTime() - t0;
                 }
+                if (seq != videoPreviewSeq) return;
                 Bitmap work = videoRawFrame.copy(Bitmap.Config.ARGB_8888, true);
                 if (work == null) throw new RuntimeException("无法创建预览帧");
-                long c0 = System.nanoTime();
-                out = composer.composeOn(work, work.getWidth(), work.getHeight(), st);
-                tCompose = System.nanoTime() - c0;
-                long b0 = System.nanoTime();
-                bg = makeBackdrop(out);
-                tBackdrop = System.nanoTime() - b0;
+                composer.composeOn(work, work.getWidth(), work.getHeight(), st);
+                if (seq != videoPreviewSeq) {
+                    work.recycle();
+                    return;
+                }
+                Bitmap bg = updateBackground ? makeBackdrop(videoRawFrame) : null;
+                ui.post(() -> {
+                    if (seq != videoPreviewSeq || videoClip != clip) {
+                        recycleQuietly(work);
+                        recycleQuietly(bg);
+                        return;
+                    }
+                    previewBase = work;
+                    displayPreview(work);
+                    if (bg != null) {
+                        backdropIndex = index;
+                        setBackdrop(bg);
+                    }
+                });
             } catch (Throwable t) {
                 Log.w("VitreLens", "视频帧预览失败", t);
+                ui.post(() -> {
+                    if (seq == videoPreviewSeq) toast("这一帧预览失败");
+                });
             }
-            final long fd = tDecode, fc = tCompose, fb = tBackdrop;
-            final Bitmap result = out, background = bg;
-            ui.post(() -> {
-                if (result == null) {
-                    toast("这一帧预览失败");
-                    return;
-                }
-                if (seq != videoPreviewSeq || videoClip != clip) {
-                    recycleQuietly(result);
-                    recycleQuietly(background);
-                    return;
-                }
-                Bitmap previous = lastComposed;
-                previewBase = result;
-                lastComposed = result;
-                if (detailMode) updateCloseUp();
-                else preview.setImageBitmap(result);
-                if (previous != null && previous != result) recycleQuietly(previous);
-                Bitmap oldBackdrop = backdropBmp;
-                backdropBmp = background;
-                backdrop.setImageBitmap(background);
-                // 旧背景图不再被任何 View 引用，不回收的话每拖一格就漏一张整屏位图
-                if (oldBackdrop != null && oldBackdrop != background) recycleQuietly(oldBackdrop);
-                // UI 玻璃重算要重新跑两块面板的 GL + 圆角；视频帧变化时 120ms 更新一次，
-                // 观感上仍然跟着背景动，但不会把拖动帧率压到个位数。
-                long now = android.os.SystemClock.uptimeMillis();
-                long gu0 = System.nanoTime();
-                if (now - lastUiGlassMs >= UI_GLASS_INTERVAL_MS) {
-                    lastUiGlassMs = now;
-                    applyUiGlass();
-                }
-                if (SCRUB_TIMING) {
-                    Log.d("VitreLens", String.format(java.util.Locale.US,
-                            "scrubTiming idx=%d decode=%.1fms compose=%.1fms backdrop=%.1fms uiGlass=%.1fms",
-                            index, fd / 1e6, fc / 1e6, fb / 1e6, (System.nanoTime() - gu0) / 1e6));
-                }
-            });
         });
+    }
+
+    private void displayPreview(Bitmap result) {
+        Bitmap previous = lastComposed;
+        lastComposed = result;
+        if (detailMode) updateCloseUp();
+        else preview.setImageBitmap(result);
+        if (previous != result) recycleQuietly(previous);
     }
 
     private void loadImage(Uri uri) {
@@ -1287,137 +1320,110 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     }
 
     private void loadImage(Uri uri, boolean quiet) {
-        clearVideoMode();
-        final LogoChoice restoredLogo = photoUris.size() > 1
-                ? logoChoices.get(uri.toString()) : null;
-        ProgressDialog pd = quiet ? null : ProgressDialog.show(this, "", "读取照片…", true, false);
-        new Thread(() -> {
+        int id = beginLoad();
+        int index = photoIndex;
+        boolean batch = batching;
+        boolean showPreview = !batch || index == photoUris.size() - 1;
+        int limit = previewMax();
+        long maxOutput = maxPixels();
+        LogoChoice restoredLogo = photoUris.size() > 1 ? logoChoices.get(uri.toString()) : null;
+        ProgressDialog pd = quiet && !batch ? null : ProgressDialog.show(this, "",
+                batch ? "正在读取第 " + (index + 1) + " 张…" : "读取照片…", true, false);
+        glQueue.execute(() -> {
+            if (id != loadId) return;
             try {
-                srcUri = uri;
-                InputStream mi = getContentResolver().openInputStream(uri);
-                meta = Meta.parse(mi, fileSize(uri));
-                if (mi != null) mi.close();
-
+                Meta parsed;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    parsed = Meta.parse(in, fileSize(uri));
+                }
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
-                InputStream in0 = getContentResolver().openInputStream(uri);
-                BitmapFactory.decodeStream(in0, null, bounds);
-                if (in0 != null) in0.close();
-                srcW = bounds.outWidth;
-                srcH = bounds.outHeight;
-
-                Bitmap bmp = decodeFull(bounds.outWidth, bounds.outHeight);
-                if (photo != null && photo != bmp) photo.recycle();
-                photo = bmp;
-                photoW = bmp.getWidth();
-                photoH = bmp.getHeight();
-                dirty = false;
-
-                if (previewBase != null) previewBase.recycle();
-                double pk = Math.min(1.0, (double) previewMax() / Math.max(photoW, photoH));
-                previewBase = Bitmap.createScaledBitmap(bmp,
-                        Math.max(1, (int) (photoW * pk)),
-                        Math.max(1, (int) (photoH * pk)), true);
-
-                Bitmap bg = makeBackdrop(bmp);
-                runOnUiThread(() -> {
-                    hint.setVisibility(View.GONE);
-                    btnExport.setEnabled(true);
-                    backdropBmp = bg;
-                    backdrop.setImageBitmap(bg);
-                    applyUiGlass();
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    BitmapFactory.decodeStream(in, null, bounds);
+                }
+                if (id != loadId) return;
+                int w = bounds.outWidth, h = bounds.outHeight;
+                Bitmap base = showPreview ? decodeImage(uri, parsed.orientation, w, h, limit) : null;
+                if (id != loadId) {
+                    recycleQuietly(base);
+                    return;
+                }
+                Bitmap bg = base == null ? null : makeBackdrop(base);
+                ui.post(() -> {
+                    if (isDestroyed()) return;
+                    if (pd != null) pd.dismiss();
+                    if (id != loadId) {
+                        recycleQuietly(base);
+                        recycleQuietly(bg);
+                        return;
+                    }
+                    srcUri = uri;
+                    meta = parsed;
+                    srcW = w;
+                    srcH = h;
+                    boolean swap = parsed.orientation >= 5 && parsed.orientation <= 8;
+                    int[] dims = ImageSize.fit(Math.max(1, swap ? h : w), Math.max(1, swap ? w : h),
+                            Integer.MAX_VALUE, maxOutput);
+                    photoW = dims[0];
+                    photoH = dims[1];
+                    previewBase = base;
+                    if (bg != null) setBackdrop(bg);
                     fillFromMeta();
                     if (photoUris.size() > 1) {
-                        if (restoredLogo != null) {
-                            restoredLogo.apply(style);
-                            Log.i("VitreLens", "Logo 恢复：brand=" + restoredLogo.brand
-                                    + "，index=" + photoIndex);
-                        } else saveCurrentLogoChoice();
-                        if (refreshers != null) for (Runnable r : refreshers) r.run();
+                        if (restoredLogo != null) restoredLogo.apply(style);
+                        else saveCurrentLogoChoice();
+                        panel.refreshAll();
                     }
-                    if (pd != null) pd.dismiss();
-                    // 换了照片，上一张的高质量预览就没用了
                     clearHqPreview();
                     buildFilmstrip();
-                    schedulePreview();
-                    if (afterLoad != null) {
-                        Runnable r = afterLoad;
-                        afterLoad = null;
-                        ui.postDelayed(r, 150);
-                    }
+                    setReady(true);
+                    if (base != null) schedulePreview();
+                    if (batch) exportOne(() -> nextBatch(index + 1));
                 });
             } catch (Throwable e) {
-                final String msg = String.valueOf(e.getMessage());
-                runOnUiThread(() -> {
+                ui.post(() -> {
+                    if (isDestroyed()) return;
                     if (pd != null) pd.dismiss();
-                    toast("读取失败：" + msg);
+                    if (id != loadId) return;
+                    setReady(false);
+                    sizeInfo.setText("照片读取失败");
+                    toast("读取失败：" + e.getMessage());
+                    if (batch) nextBatch(index + 1);
                 });
             }
-        }).start();
+        });
     }
 
-    /**
-     * 先把照片 centerCrop 成屏幕尺寸，再对**整屏**统一做一次轻高斯。
-     *
-     * <p>这张位图同时用于背景显示和两块玻璃面板的取样。这样面板里一定也有高斯，
-     * 且左栏与右面板共享同一个模糊半径；面板自身只负责折射、反射和边缘，不再二次模糊。
-     */
+    /** Create a bounded texture on the GL queue. The view and its lenses share centerCrop. */
     private Bitmap makeBackdrop(Bitmap src) {
-        // 背景最终要过一遍高斯并垫在面板后面，分辨率减半肉眼几乎看不出来，
-        // 但缩放/模糊的像素量直接降到 1/4。视频逐帧预览时这是每帧的大头。
-        int vw = Math.max(1, backdrop.getWidth() / BACKDROP_SCALE_DOWN);
-        int vh = Math.max(1, backdrop.getHeight() / BACKDROP_SCALE_DOWN);
-        float scale = Math.max(vw / (float) src.getWidth(), vh / (float) src.getHeight());
-        int sw = Math.max(vw, Math.round(src.getWidth() * scale));
-        int sh = Math.max(vh, Math.round(src.getHeight() * scale));
-
-        // centerCrop 的中间结果比屏幕大不少（横屏视频在竖屏上可达 40MB）。
-        // 视频逐帧预览时每格都新建一张，GC 会持续抖动；这里按尺寸复用同一张缓冲。
-        if (backdropScaled == null || backdropScaled.isRecycled()
-                || backdropScaled.getWidth() != sw || backdropScaled.getHeight() != sh) {
-            recycleQuietly(backdropScaled);
-            backdropScaled = Bitmap.createScaledBitmap(src, sw, sh, true);
-        } else {
-            Canvas sc = new Canvas(backdropScaled);
-            backdropRect.set(0, 0, sw, sh);
-            sc.drawBitmap(src, null, backdropRect, backdropPaint);
-        }
-
+        int w = src.getWidth(), h = src.getHeight();
+        int[] dims = ImageSize.fit(w, h, 384, 100000);
+        int vw = dims[0], vh = dims[1];
         Bitmap out = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
-        Canvas c = new Canvas(out);
-        c.drawBitmap(backdropScaled, (vw - sw) / 2f, (vh - sh) / 2f, null);
-
+        new Canvas(out).drawBitmap(src, null, new Rect(0, 0, vw, vh), backdropPaint);
         if (backdropPx == null || backdropPx.length < vw * vh) backdropPx = new int[vw * vh];
-        int[] px = backdropPx;
-        out.getPixels(px, 0, vw, 0, 0, vw, vh);
-        Blur.boxBlur(px, vw, vh, Math.max(2, Math.round(vw / 260f)));
-        out.setPixels(px, 0, vw, 0, 0, vw, vh);
+        out.getPixels(backdropPx, 0, vw, 0, 0, vw, vh);
+        Blur.boxBlur(backdropPx, vw, vh, Math.max(2, Math.min(vw, vh) / 32));
+        out.setPixels(backdropPx, 0, vw, 0, 0, vw, vh);
         return out;
     }
 
-    private Bitmap decodeFull(int rawW, int rawH) throws Exception {
-        Uri uri = srcUri;
-        int orient = meta == null ? 1 : meta.orientation;
-        Bitmap bmp = null;
+    /** A zero edge requests the export resolution. Only export requires mutable pixels. */
+    private Bitmap decodeImage(Uri uri, int orient, int rawW, int rawH, int edge) throws Exception {
+        Bitmap bmp;
         boolean rotatedByDecoder = true;
         final long cap = maxPixels();
+        final int limit = edge == 0 ? Integer.MAX_VALUE : edge;
 
         try {
             ImageDecoder.Source src = ImageDecoder.createSource(getContentResolver(), uri);
             bmp = ImageDecoder.decodeBitmap(src, (decoder, info, s) -> {
                 decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-                decoder.setMutableRequired(true);
-                // 直接按内存上限解码：200MP 的图先解成 8 亿字节再缩小，必然先 OOM/长 GC。
-                // 用 setTargetSize 让解码器在解码阶段就降采样（旋转后的尺寸由 info.getSize() 给出）。
+                decoder.setMutableRequired(edge == 0);
                 android.util.Size size = info.getSize();
-                if (size != null && size.getWidth() > 0 && size.getHeight() > 0) {
-                    double px = (double) size.getWidth() * size.getHeight();
-                    if (px > cap) {
-                        double k = Math.sqrt(cap / px);
-                        decoder.setTargetSize(
-                                Math.max(1, (int) Math.round(size.getWidth() * k)),
-                                Math.max(1, (int) Math.round(size.getHeight() * k)));
-                    }
+                int[] dims = ImageSize.fit(size.getWidth(), size.getHeight(), limit, cap);
+                if (dims[0] != size.getWidth() || dims[1] != size.getHeight()) {
+                    decoder.setTargetSize(dims[0], dims[1]);
                 }
             });
             if (orient >= 5 && orient <= 8 && rawW > 0 && bmp.getWidth() == rawW && bmp.getHeight() == rawH) {
@@ -1426,15 +1432,12 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         } catch (Throwable t) {
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            // 兜底路径没有 setTargetSize，用 inSampleSize 先粗降一层，避免同样的超大分配
-            long rawPx = (long) Math.max(1, rawW) * Math.max(1, rawH);
-            if (rawPx > cap) {
-                int sample = (int) Math.floor(Math.sqrt(rawPx / (double) cap));
-                o.inSampleSize = Math.max(1, sample);
+            int[] target = ImageSize.fit(rawW, rawH, limit, cap);
+            o.inSampleSize = ImageSize.sample(rawW, rawH, target);
+            o.inMutable = edge == 0;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                bmp = BitmapFactory.decodeStream(in, null, o);
             }
-            InputStream in1 = getContentResolver().openInputStream(uri);
-            bmp = BitmapFactory.decodeStream(in1, null, o);
-            if (in1 != null) in1.close();
             if (bmp != null && orient != 1) {
                 Matrix mx = new Matrix();
                 switch (orient) {
@@ -1454,19 +1457,19 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
             rotatedByDecoder = true;
         }
         if (bmp == null) throw new RuntimeException("无法解码这张图片");
-        decodedUpright = rotatedByDecoder;
-
+        if (edge == 0) decodedUpright = rotatedByDecoder;
         int w = bmp.getWidth(), h = bmp.getHeight();
-        double px = (double) w * h;
-        if (px > cap) {
-            double k = Math.sqrt(cap / px);
-            Bitmap s = Bitmap.createScaledBitmap(bmp, Math.max(1, (int) (w * k)), Math.max(1, (int) (h * k)), true);
-            if (s != bmp) bmp.recycle();
-            bmp = s;
+        int[] target = ImageSize.fit(w, h, limit, cap);
+        if (target[0] != w || target[1] != h) {
+            Bitmap scaled = Bitmap.createScaledBitmap(bmp, target[0], target[1], true);
+            if (scaled != bmp) bmp.recycle();
+            bmp = scaled;
         }
-        if (!bmp.isMutable()) {
-            Bitmap c = bmp.copy(Bitmap.Config.ARGB_8888, true);
-            if (c != null) { bmp.recycle(); bmp = c; }
+        if (edge == 0 && !bmp.isMutable()) {
+            Bitmap copy = bmp.copy(Bitmap.Config.ARGB_8888, true);
+            if (copy == null) throw new RuntimeException("无法创建导出位图");
+            bmp.recycle();
+            bmp = copy;
         }
         return bmp;
     }
@@ -1534,7 +1537,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
         StringBuilder st = new StringBuilder();
         st.append(photoW).append(" × ").append(photoH);
-        if (srcW > 0 && (srcW != photoW || srcH != photoH)) st.append(" · 已按内存上限缩放");
+        if ((long) srcW * srcH > (long) photoW * photoH) st.append(" · 已按内存上限缩放");
         if (meta != null && meta.motion) {
             st.append(" · 动态照片");
             if (hasVideo) {
@@ -1548,7 +1551,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         if (meta != null) {
             if (meta.hdr) {
                 st.append(" · 照片 ProXDR ✓");
-                if (srcW > 0 && (srcW != photoW || srcH != photoH)) {
+                if ((long) srcW * srcH > (long) photoW * photoH) {
                     st.append("（已缩放，增益图可能对不上）");
                 }
             } else if (meta.motion) {
@@ -1593,183 +1596,6 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     }
 
     /* ── 预览 ── */
-
-    /**
-     * 把界面上的玻璃面板换成「真」液态玻璃：取背景图对应区域的像素，
-     * 走和导出完全相同的那套着色器渲染，再作为背景贴回去。
-     *
-     * <p>背景是静态位图，所以每个面板只需要算一次（换照片时重算）。
-     * 界面上的文字/控件画在这层之上，所以看到的是「背景被玻璃折射」的效果。
-     */
-    /**
-     * 把位图四个角按圆角裁掉（alpha 清零，边缘 1px 做抗锯齿）。
-     * 只处理四个 radius×radius 的方块，代价可以忽略。
-     */
-    private Bitmap roundCorners(Bitmap src, int w, int h, float radius) {
-        if (src == null) return null;
-        Bitmap out = src;
-        try {
-            if (!src.isMutable()) {
-                out = src.copy(Bitmap.Config.ARGB_8888, true);
-            }
-            if (out == null) return src;
-            float r = Math.max(0f, Math.min(radius, Math.min(w, h) / 2f));
-            int ri = (int) Math.ceil(r);
-            if (ri <= 0 || w < ri || h < ri) return out;
-            // 四个角各一次 getPixels/setPixels：原来是逐像素 getPixel/setPixel，
-            // 22dp 圆角在 3× 屏上每个角要 4000+ 次 JNI 往返，两块面板就是 3.5 万次。
-            int[] px = new int[ri * ri];
-            applyCornerAlpha(out, w, h, ri, r, 0, px);   // 左上
-            applyCornerAlpha(out, w, h, ri, r, 1, px);   // 右上
-            applyCornerAlpha(out, w, h, ri, r, 2, px);   // 左下
-            applyCornerAlpha(out, w, h, ri, r, 3, px);   // 右下
-        } catch (Throwable t) {
-            return src;
-        }
-        return out;
-    }
-
-    /** 批量处理一个角的 alpha；corner: 0 左上 / 1 右上 / 2 左下 / 3 右下 */
-    private void applyCornerAlpha(Bitmap b, int w, int h, int ri, float r, int corner, int[] px) {
-        int ox = (corner == 1 || corner == 3) ? w - ri : 0;
-        int oy = (corner >= 2) ? h - ri : 0;
-        if (ox < 0 || oy < 0 || ri <= 0) return;
-        b.getPixels(px, 0, ri, ox, oy, ri, ri);
-        boolean mirrorX = corner == 1 || corner == 3;
-        boolean mirrorY = corner >= 2;
-        for (int y = 0; y < ri; y++) {
-            int ly = mirrorY ? ri - 1 - y : y;
-            float dy = Math.max(0f, r - ly - 0.5f);
-            for (int x = 0; x < ri; x++) {
-                int lx = mirrorX ? ri - 1 - x : x;
-                float dx = Math.max(0f, r - lx - 0.5f);
-                float d = (float) Math.hypot(dx, dy);
-                float cover = Math.max(0f, Math.min(1f, r - d + 0.5f));
-                if (cover >= 1f) continue;
-                int idx = y * ri + x;
-                int c = px[idx];
-                int a = Math.round(((c >>> 24) & 0xFF) * cover);
-                px[idx] = (a << 24) | (c & 0x00FFFFFF);
-            }
-        }
-        b.setPixels(px, 0, ri, ox, oy, ri, ri);
-    }
-
-    private void applyUiGlass() {
-        if (glass == null || backdropBmp == null) return;
-        // 左栏真正显示的是 rail 里的那颗胶囊，玻璃要贴在它上面
-        View railBox = findViewById(R.id.rail);
-        View pill = (railBox instanceof ViewGroup && ((ViewGroup) railBox).getChildCount() > 0)
-                ? ((ViewGroup) railBox).getChildAt(0) : railBox;
-        renderGlassBg(pill, 22f);
-        renderGlassBg(findViewById(R.id.scroll), 22f);
-    }
-
-    private void renderGlassBg(final View v, final float radiusDp) {
-        if (glass == null || backdropBmp == null || backdropBmp.isRecycled()) return;
-        if (v == null || v.getWidth() < 8 || v.getHeight() < 8) {
-            Log.w("VitreLens", "UI 玻璃跳过：视图尺寸为 0");
-            return;
-        }
-
-        final int vw = v.getWidth(), vh = v.getHeight();
-        int[] bLoc = new int[2], vLoc = new int[2];
-        backdrop.getLocationInWindow(bLoc);
-        v.getLocationInWindow(vLoc);
-        float vx = vLoc[0] - bLoc[0];
-        float vy = vLoc[1] - bLoc[1];
-
-        // 背景图是半分辨率的：取样坐标要按比例缩回去，面板玻璃才能对上真实背景
-        Bitmap srcBmp = backdropBmp;
-        float sx = srcBmp.getWidth() / (float) Math.max(1, backdrop.getWidth());
-        float sy = srcBmp.getHeight() / (float) Math.max(1, backdrop.getHeight());
-        int bx = Math.max(0, Math.round(vx * sx));
-        int by = Math.max(0, Math.round(vy * sy));
-        int bw = Math.min(Math.round(vw * sx), srcBmp.getWidth() - bx);
-        int bh = Math.min(Math.round(vh * sy), srcBmp.getHeight() - by);
-        if (bw < 8 || bh < 8) return;
-
-        Bitmap base;
-        try {
-            Bitmap crop = Bitmap.createBitmap(srcBmp, bx, by, bw, bh);
-            base = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
-            Canvas bc = new Canvas(base);
-            bc.drawBitmap(crop, null, new Rect(0, 0, vw, vh), new Paint(Paint.FILTER_BITMAP_FLAG));
-            crop.recycle();
-        } catch (Throwable t) {
-            return;
-        }
-        // 和背景那层压暗对齐（#B307080B 是全黑度，玻璃自己要更亮一点才像浮在上面）
-        new Canvas(base).drawColor(0xA607080B);
-
-        final WatermarkPainter.Style ust = uiGlassStyle();
-        final float radiusPx = radiusDp * getResources().getDisplayMetrics().density;
-
-        glQueue.execute(() -> {
-            Bitmap out = null;
-            long tRender = 0;
-            try {
-                WatermarkPainter.Panel p = new WatermarkPainter.Panel();
-                p.x = 0;
-                p.y = 0;
-                p.w = vw;
-                p.h = vh;
-                p.r = radiusPx;
-                p.bevel = vh * 0.5f * (ust.depthPct / 100f);
-                p.edgeW = p.bevel;
-                long r0 = System.nanoTime();
-                out = glass.render(base, 0, 0, vw, vh, p, ust, true);
-                tRender = System.nanoTime() - r0;
-            } catch (Throwable t) {
-                Log.w("VitreLens", "UI 玻璃渲染失败", t);
-            }
-            final Bitmap res = out;
-            final long fr = tRender;
-            ui.post(() -> {
-                if (res == null) return;
-                // 着色器在圆角之外原样输出背景像素（mask=0），贴到方形 View 上
-                // 四个角就会露出「没处理过的原始背景」—— 看起来就是四个硬棱角。
-                // 这里按圆角把四角抠成透明，露出下面的整屏背景。
-                // 直接按圆角的 alpha 清零。之前用 PorterDuff.DST_IN 画一遍圆角，
-                // 实测在模拟器上没生效 —— 四个角仍然是实心的，于是面板边界看起来是个直角矩形。
-                long m0 = System.nanoTime();
-                Bitmap masked = roundCorners(res, vw, vh, radiusPx);
-                v.setBackground(new android.graphics.drawable.BitmapDrawable(
-                        getResources(), masked));
-                if (SCRUB_TIMING) {
-                    Log.d("VitreLens", String.format(java.util.Locale.US,
-                            "uiGlassTiming %dx%d render=%.1fms round=%.1fms",
-                            vw, vh, fr / 1e6, (System.nanoTime() - m0) / 1e6));
-                }
-            });
-        });
-    }
-
-    /** 界面玻璃用的参数：磨砂、低反射、折射克制 —— 和导出用的预设是同一套字段 */
-    private WatermarkPainter.Style uiGlassStyle() {
-        WatermarkPainter.Style s = new WatermarkPainter.Style();
-        s.ior = 1.46f;
-        s.radiusPct = 100f;
-        // 界面面板尺寸差很大，用像素而不是百分比，两块才像同一个材质。
-        // 斜面必须明显小于圆角（22dp≈44px），否则圆角处会被折出棱角。
-        s.pixelUnits = true;
-        s.depthPct = 14f;
-        s.thicknessPct = 10f;
-        // 不再二次模糊：背景本身已经是模糊过的，面板再糊一遍会比周围更糊
-        // （而且模糊半径是按渲染块宽度算的，左栏和右面板本来就会差出好几倍）。
-        s.roughPct = 0f;
-        s.dispPct = 5f;
-        s.reflPct = 22f;
-        s.transPct = 97f;
-        s.glossPct = 24f;
-        s.shadowPct = 0f;
-        s.whitePct = 0f;
-        s.warpPct = 0f;
-        s.edgePct = 30f;
-        s.segments = 64;
-        s.tintOn = true;
-        return s;
-    }
 
     /** 预览上显示的位图相对视图的缩放比（fitCenter），用来把手指位移换算成图像像素 */
     private float viewToImageScale() {
@@ -1831,7 +1657,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
     /** 拖动时每帧都要重画，不能等 schedulePreview 的 70ms 防抖 */
     private void runPreviewNow() {
-        if (previewBusy) return;
+        if (previewBusy && jellyRunning) return;
         ui.removeCallbacks(previewTask);
         ui.post(previewTask);
     }
@@ -1839,57 +1665,58 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     private void schedulePreview() {
         if (videoClip != null) {
             // 样式变化只重跑水印合成，复用已解码的原始帧，不重复访问视频解码器
-            ui.removeCallbacks(videoStyleTask);
-            ui.postDelayed(videoStyleTask, 70);
+            videoPreviewSeq++;
+            ui.removeCallbacks(videoFrameTask);
+            ui.postDelayed(videoFrameTask, 55);
             return;
         }
         if (previewBase == null) return;
         ui.removeCallbacks(previewTask);
-        ui.postDelayed(previewTask, 70);
+        previewSeq++;
+        ui.postDelayed(previewTask, 55);
     }
 
     private final Runnable previewTask = this::runPreview;
 
     private void runPreview() {
         if (videoClip != null) {
-            renderVideoPreview(false);
+            renderVideoPreview();
             return;
         }
         if (previewBase == null) return;
         final WatermarkPainter.Style st = style.copy();
         final int seq = ++previewSeq;
+        final Bitmap base = previewBase;
         final float jx = jellyX, jy = jellyY, jp = jellyP;
         previewBusy = true;
         glQueue.execute(() -> {
             Bitmap out = null;
             try {
-                Bitmap base = previewBase;
-                if (base != null) {
+                if (seq == previewSeq) {
                     Bitmap work = base.copy(Bitmap.Config.ARGB_8888, true);
                     if (work != null) {
                         out = composer.composeOn(work, work.getWidth(), work.getHeight(), st, jx, jy, jp);
                     }
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable error) {
+                Log.w("VitreLens", "照片预览合成失败", error);
             }
             final Bitmap result = out;
             ui.post(() -> {
                 previewBusy = false;
-                if (result == null) return;
+                if (result == null) {
+                    if (seq == previewSeq) {
+                        preview.setImageBitmap(base);
+                        toast("水印预览失败，正在显示原图");
+                    }
+                    return;
+                }
                 // 过期的帧没人会显示，必须回收，否则每次拖动滑块都漏一张整图
                 if (seq != previewSeq) {
                     recycleQuietly(result);
                     return;
                 }
-                Bitmap prev = lastComposed;
-                lastComposed = result;
-                if (detailMode) {
-                    updateCloseUp();
-                } else {
-                    preview.setImageBitmap(result);
-                }
-                // setImageBitmap 之后 ImageView 已经不再引用上一张，可以安全回收
-                if (prev != null && prev != result) recycleQuietly(prev);
+                displayPreview(result);
             });
         });
     }
@@ -1953,7 +1780,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
             startBatch();
             return;
         }
-        if (photo == null) return;
+        if (srcUri == null) return;
         exportOne(null);
     }
 
@@ -1991,6 +1818,9 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                             }
                         }, limit, codecMode, false, motionPhotoLayout);
                 return;
+            } catch (VideoWatermark.DecoderUnavailable unavailable) {
+                if (!keep || codecMode == 1) throw unavailable;
+                last = unavailable;
             } catch (Throwable t) {
                 last = t;
                 Log.w("VitreLens", "编码尝试失败：limit=" + limit + " codecMode=" + codecMode, t);
@@ -2043,6 +1873,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 getContentResolver().update(outUri, done, null, null);
                 setPdMessage(pd, "导出完成");
                 ui.post(() -> {
+                    if (isDestroyed()) return;
                     pd.dismiss();
                     toast("已导出视频 → Movies/VitreLens");
                     // 以前这些信息只打到 logcat，用户看不到；现在直接弹出来，还能一键复制
@@ -2055,6 +1886,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 Log.e("VitreLens", "普通视频导出失败", t);
                 final String msg = String.valueOf(t.getMessage());
                 ui.post(() -> {
+                    if (isDestroyed()) return;
                     pd.dismiss();
                     new AlertDialog.Builder(this)
                             .setTitle("视频导出失败")
@@ -2108,13 +1940,17 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
 
     private void startBatch() {
         saveCurrentLogoChoice();
+        batching = true;
         batchOk = 0;
         photoIndex = -1;
         nextBatch(0);
     }
 
     private void nextBatch(final int i) {
+        if (isDestroyed()) return;
         if (i >= photoUris.size()) {
+            batching = false;
+            setReady(previewBase != null);
             toast("已导出 " + batchOk + " / " + photoUris.size() + " 张到 Pictures/VitreLens");
             photoIndex = Math.max(0, Math.min(photoIndex, photoUris.size() - 1));
             buildFilmstrip();
@@ -2123,12 +1959,11 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         photoIndex = i;
         buildFilmstrip();
         // 加载完这一张再导出，导出完再进下一张
-        afterLoad = () -> exportOne(() -> nextBatch(i + 1));
         loadImage(photoUris.get(i), true);
     }
 
     private void exportOne(final Runnable onDone) {
-        if (photo == null) {
+        if (srcUri == null) {
             if (onDone != null) onDone.run();
             return;
         }
@@ -2140,14 +1975,6 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
             Uri outUri = null;
             java.io.File newVideo = null;
             try {
-                if (dirty || photo == null) {
-                    if (photo != null) photo.recycle();
-                    photo = decodeFull(srcW, srcH);
-                    photoW = photo.getWidth();
-                    photoH = photo.getHeight();
-                    dirty = false;
-                }
-
                 long newVideoLen = 0;
                 String videoWarn = null;
                 if (wantVideo && meta != null && meta.trailerVideoLength > 0) {
@@ -2162,14 +1989,19 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                     }
                 }
 
-                Bitmap out = composer.composeOn(photo, photoW, photoH, st);
-                ByteArrayOutputStream bos = new ByteArrayOutputStream(1 << 22);
-                if (!out.compress(Bitmap.CompressFormat.JPEG, 100, bos)) {
-                    throw new RuntimeException("JPEG 编码失败");
+                // Decode after the motion clip so the large bitmap never overlaps video buffers.
+                Bitmap photo = decodeImage(srcUri, meta.orientation, srcW, srcH, 0);
+                byte[] jpeg;
+                try {
+                    composer.composeOn(photo, photo.getWidth(), photo.getHeight(), st);
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream(1 << 22);
+                    if (!photo.compress(Bitmap.CompressFormat.JPEG, 100, bos)) {
+                        throw new RuntimeException("JPEG 编码失败");
+                    }
+                    jpeg = bos.toByteArray();
+                } finally {
+                    photo.recycle();
                 }
-                byte[] jpeg = bos.toByteArray();
-                bos = null;
-                dirty = true;
 
                 // 带毫秒：批量导出时相邻两张经常落在同一秒，会生成 "xxx (1).jpg" 这种重名
                 String name = "VL_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
@@ -2237,6 +2069,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 final boolean warn = videoWarn != null;
                 batchOk++;
                 ui.post(() -> {
+                    if (isDestroyed()) return;
                     pd.dismiss();
                     if (warn) {
                         new AlertDialog.Builder(this)
@@ -2245,7 +2078,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                                         + "\n\n视频部分保持原样，没有改动。")
                                 .setPositiveButton("好", null)
                                 .show();
-                    } else {
+                    } else if (!batching) {
                         toast(outMsg);
                         if (hadVideo) showDiagDialog("动态照片导出完成 · 诊断");
                     }
@@ -2260,6 +2093,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 String m = e.getMessage();
                 final String msg = (m == null || m.trim().isEmpty()) ? e.getClass().getSimpleName() : m;
                 ui.post(() -> {
+                    if (isDestroyed()) return;
                     pd.dismiss();
                     if (onDone != null) {
                         // 批量时弹框会挡住后面每一张，只记日志继续
@@ -2337,7 +2171,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         if (m.isEmpty() || m.equals("IllegalStateException") || m.equals("null")) {
             return "这台设备的解码器解不了这段视频（多半是 10bit / HDR 视频）";
         }
-        if (m.contains("没有可用的视频解码器")) return "系统里没有能解 HEVC 的解码器";
+        if (m.contains("没有可用的视频解码器")) return "系统里没有可用的视频解码器";
         return m;
     }
 

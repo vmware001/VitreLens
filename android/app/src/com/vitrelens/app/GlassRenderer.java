@@ -49,7 +49,6 @@ class GlassRenderer {
 
     private Bitmap blurBitmap, blurBitmap2;
     private ByteBuffer readBack;
-    private byte[] flipPixels;
     /** 高斯路径的像素缓冲，按尺寸复用 */
     private int[] blurPixels;
     private final Paint scalePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -63,7 +62,7 @@ class GlassRenderer {
         // initEgl 之后上下文必须保持 current，着色器编译/纹理创建才能生效；
         // 全部做完了再交还（渲染在后台线程，那里会重新 makeCurrent）。
         try {
-            buildProgram(vert, frag);
+            buildProgram(vert, "#define BITMAP_READBACK 1\n" + frag);
 
             int[] max = new int[1];
             GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0);
@@ -303,7 +302,7 @@ class GlassRenderer {
     }
 
     /**
-     * 渲染一条水印条带。
+     * 渲染一条水印条带。返回的位图由渲染器复用，不可回收。
      * @param crop   该条带的原始像素（尺寸即输出尺寸）
      * @param cropX  条带在整幅图里的左上角 x
      * @param cropY  条带在整幅图里的左上角 y
@@ -311,29 +310,8 @@ class GlassRenderer {
      * @param fullH  整幅输出高度
      * @param p      面板参数（条带坐标系）
      */
-    Bitmap render(Bitmap crop, int cropX, int cropY, int fullW, int fullH,
-                  WatermarkPainter.Panel p, WatermarkPainter.Style st) {
-        // 导出（大图）走真高斯；预览和视频帧用快路径
-        return render(crop, cropX, cropY, fullW, fullH, p, st, fullW >= 1600);
-    }
-
-    Bitmap render(Bitmap crop, int cropX, int cropY, int fullW, int fullH,
-                  WatermarkPainter.Panel p, WatermarkPainter.Style st, boolean hq) {
-        return renderInternal(crop, cropX, cropY, fullW, fullH, p, st, hq, false);
-    }
-
-    /**
-     * 逐帧合成专用：返回内部复用的位图，调用方画完即可，**不要 recycle**。
-     * 视频每帧都要渲染整条带，4K 下每帧省一张 ~33MB 的位图分配。
-     */
     Bitmap renderShared(Bitmap crop, int cropX, int cropY, int fullW, int fullH,
                         WatermarkPainter.Panel p, WatermarkPainter.Style st, boolean hq) {
-        return renderInternal(crop, cropX, cropY, fullW, fullH, p, st, hq, true);
-    }
-
-    private Bitmap renderInternal(Bitmap crop, int cropX, int cropY, int fullW, int fullH,
-                                  WatermarkPainter.Panel p, WatermarkPainter.Style st,
-                                  boolean hq, boolean shared) {
         int w = crop.getWidth();
         int h = crop.getHeight();
         if (!bind()) throw new RuntimeException("EGL makeCurrent 失败");
@@ -430,37 +408,17 @@ class GlassRenderer {
         GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBack);
         readBack.position(0);
 
-        // Android 的 ARGB_8888 在内存里就是 R,G,B,A 字节序，与 GL_RGBA 一致，
-        // 所以只需要上下翻转，不用再逐像素换通道。
-        //
-        // 说明：readBack 必须是 direct buffer（GLES20.glReadPixels 不接受堆缓冲）。
-        // Android 3.0 起 libcore 的 direct buffer 是堆内实现的（hasArray()/array() 可用），
-        // 所以原来的 array() + System.arraycopy 写法是有效的，并非崩溃点。
-        // 这里改成逐行 get()、在拷贝的同时完成翻转，行为等价，只是少一次中间数组引用。
-        if (flipPixels == null || flipPixels.length < byteCount) flipPixels = new byte[byteCount];
-        byte[] out = flipPixels;
-        int row = w * 4;
-        for (int y = 0; y < h; y++) {
-            readBack.position((h - 1 - y) * row);
-            readBack.get(out, y * row, row);
+        // The bitmap shader writes top-to-bottom rows, ready for a direct RGBA copy.
+        if (sharedOut == null || sharedOut.isRecycled()
+                || sharedOut.getWidth() != w || sharedOut.getHeight() != h) {
+            if (sharedOut != null) sharedOut.recycle();
+            sharedOut = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         }
-        Bitmap bmp;
-        if (shared) {
-            // 逐帧合成复用同一张输出位图：调用方画完即可，下一个处理线程会覆盖它
-            if (sharedOut == null || sharedOut.isRecycled()
-                    || sharedOut.getWidth() != w || sharedOut.getHeight() != h) {
-                if (sharedOut != null) sharedOut.recycle();
-                sharedOut = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            }
-            bmp = sharedOut;
-        } else {
-            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        }
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(out));
+        sharedOut.copyPixelsFromBuffer(readBack);
         GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
                 GLES20.GL_TEXTURE_2D, 0, 0);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        return bmp;
+        return sharedOut;
     }
 
     int maxTexture() { return maxTex; }
@@ -515,7 +473,6 @@ class GlassRenderer {
             sharedOut = null;
         }
         blurPixels = null;
-        flipPixels = null;
         readBack = null;
         scaleCanvas = null;
     }

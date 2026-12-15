@@ -2,274 +2,319 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#07080B">
+    android:background="#091222">
 
-    <!-- 照片的模糊副本，充当整屏背景 -->
     <ImageView
         android:id="@+id/backdrop"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:scaleType="centerCrop"
-        android:contentDescription="背景" />
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop" />
 
     <View
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#B307080B" />
+        android:background="#88071122" />
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
+        android:paddingHorizontal="12dp"
         android:fitsSystemWindows="true">
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="center_vertical"
-            android:paddingStart="16dp"
-            android:paddingEnd="12dp"
-            android:paddingTop="10dp"
-            android:paddingBottom="8dp">
+            android:layout_height="68dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="2dp"
+            android:gravity="center_vertical">
 
             <LinearLayout
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:layout_height="wrap_content"
                 android:orientation="vertical">
 
                 <LinearLayout
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="horizontal"
                     android:gravity="center_vertical">
-
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="VitreLens"
-                        android:textColor="#F2FFFFFF"
-                        android:textSize="18sp"
-                        android:letterSpacing="0.03"
-                        android:textStyle="bold" />
+                        android:fontFamily="@font/inter"
+                        android:textSize="21sp"
+                        android:letterSpacing="-0.035"
+                        android:textStyle="bold"
+                        android:textColor="#F6FBFF" />
 
-                    <!-- 点这里检查更新。10sp 的字太小点不中，用 padding 把热区撑到 32dp 高 -->
                     <TextView
                         android:id="@+id/tvVer"
                         android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="2dp"
-                        android:paddingStart="8dp"
-                        android:paddingEnd="8dp"
-                        android:paddingTop="9dp"
-                        android:paddingBottom="9dp"
-                        android:text="v1.0"
-                        android:textColor="#80FFFFFF"
-                        android:textSize="10sp" />
+                        android:layout_height="32dp"
+                        android:paddingHorizontal="7dp"
+                        android:gravity="center"
+                        android:singleLine="true"
+                        android:textColor="#B7EAEFFF"
+                        android:textSize="11sp" />
                 </LinearLayout>
 
                 <TextView
                     android:id="@+id/sizeInfo"
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:singleLine="true"
+                    android:ellipsize="end"
                     android:text="液态玻璃水印"
-                    android:textColor="#99FFFFFF"
-                    android:textSize="10sp" />
+                    android:textColor="#BDCCDE"
+                    android:textSize="11sp" />
             </LinearLayout>
 
             <TextView
                 android:id="@+id/btnPick"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
-                android:text="选择"
-                android:textSize="12.5sp"
-                android:textColor="#F0FFFFFF"
-                android:gravity="center"
-                android:paddingStart="18dp"
-                android:paddingEnd="18dp"
-                android:background="@drawable/bg_btn" />
+                style="@style/Action"
+                android:drawableStart="@drawable/ic_add"
+                android:text="导入" />
 
             <TextView
                 android:id="@+id/btnExport"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
+                style="@style/Action"
                 android:layout_marginStart="8dp"
-                android:text="导出"
-                android:textSize="12.5sp"
-                android:textColor="#F0FFFFFF"
-                android:gravity="center"
-                android:paddingStart="18dp"
-                android:paddingEnd="18dp"
-                android:background="@drawable/bg_btn" />
+                android:background="@drawable/bg_primary"
+                android:textColor="#092735"
+                android:textStyle="bold"
+                android:drawableStart="@drawable/ic_export"
+                android:text="导出" />
         </LinearLayout>
 
-        <FrameLayout
-            android:id="@+id/stage"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1.05"
-            android:layout_marginStart="12dp"
-            android:layout_marginEnd="12dp"
-            android:minHeight="150dp"
-            android:background="@drawable/bg_glass_card"
-            android:clipToOutline="true">
-
-            <ImageView
-                android:id="@+id/preview"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:scaleType="fitCenter"
-                android:contentDescription="预览" />
-
-            <!-- 实况照片的动态部分：点「播放」时显示，盖住静态预览 -->
-            <TextureView
-                android:id="@+id/videoView"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:visibility="gone" />
-
-            <!-- 视频上的水印覆盖层（Canvas 绘制，位置与导出时一致） -->
-            <com.vitrelens.app.VideoMarkView
-                android:id="@+id/videoMark"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/hint"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_gravity="center"
-                android:text="选择一张照片开始"
-                android:textColor="#8AFFFFFF"
-                android:textSize="13sp" />
-
-            <!-- 播放实况照片的动态部分（仅当照片带视频时可用） -->
-            <TextView
-                android:id="@+id/btnPlay"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_gravity="top|start"
-                android:layout_margin="8dp"
-                android:text="播放"
-                android:textSize="11sp"
-                android:textColor="#E6FFFFFF"
-                android:gravity="center"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:background="@drawable/bg_chip"
-                android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/btnDetail"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_gravity="top|end"
-                android:layout_margin="8dp"
-                android:text="特写"
-                android:textSize="11sp"
-                android:textColor="#E6FFFFFF"
-                android:gravity="center"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:background="@drawable/bg_chip" />
-        </FrameLayout>
-
-        <!-- 普通视频模式：选择要高质量预览的精确帧 -->
         <LinearLayout
-            android:id="@+id/videoFrameBar"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:layout_marginStart="12dp"
-            android:layout_marginEnd="12dp"
-            android:layout_marginTop="8dp"
-            android:paddingStart="14dp"
-            android:paddingEnd="14dp"
-            android:paddingTop="8dp"
-            android:paddingBottom="6dp"
-            android:background="@drawable/bg_glass_card"
-            android:visibility="gone">
-
-            <TextView
-                android:id="@+id/videoFrameLabel"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="第 1 帧 · 00:00.000"
-                android:textColor="#E6FFFFFF"
-                android:textSize="11sp" />
-
-            <SeekBar
-                android:id="@+id/videoFrameSeek"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:splitTrack="false" />
-        </LinearLayout>
-
-        <!-- 选了多张照片时显示，点缩略图切换当前编辑的那张 -->
-        <HorizontalScrollView
-            android:id="@+id/filmRow"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:layout_marginTop="8dp"
-            android:scrollbars="none"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:id="@+id/filmstrip"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal" />
-        </HorizontalScrollView>
-
-        <!-- 下半部分：左边一排按钮，点哪个右边就换成哪一组选项 -->
-        <LinearLayout
+            android:id="@+id/workspace"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
-            android:orientation="horizontal"
-            android:layout_marginTop="10dp"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:baselineAligned="false">
+            android:baselineAligned="false"
+            android:orientation="vertical">
 
             <LinearLayout
-                android:id="@+id/rail"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:orientation="vertical" />
-
-            <ScrollView
-                android:id="@+id/scroll"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
+                android:id="@+id/mediaColumn"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
                 android:layout_weight="1"
-                android:layout_marginStart="10dp"
-                android:clipToPadding="false"
-                android:scrollbars="none">
+                android:orientation="vertical">
 
+                <FrameLayout
+                    android:id="@+id/stage"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:clipToOutline="true">
+
+                    <ImageView
+                        android:id="@+id/preview"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:scaleType="fitCenter"
+                        android:contentDescription="预览" />
+
+                    <!-- 实况照片的动态部分：点「播放」时显示，盖住静态预览 -->
+                    <TextureView
+                        android:id="@+id/videoView"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:visibility="gone" />
+
+                    <!-- 视频上的水印覆盖层（Canvas 绘制，位置与导出时一致） -->
+                    <com.vitrelens.app.VideoMarkView
+                        android:id="@+id/videoMark"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:visibility="gone" />
+
+                    <LinearLayout
+                        android:id="@+id/hint"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:orientation="vertical"
+                        android:gravity="center">
+
+                        <ImageView
+                            android:id="@+id/emblem"
+                            android:layout_width="68dp"
+                            android:layout_height="68dp"
+                            android:layout_marginBottom="12dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_lens" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="添加照片或视频"
+                            android:textSize="21sp"
+                            android:textStyle="bold"
+                            android:letterSpacing="0.02"
+                            android:textColor="#FFFFFF" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:text="照片可多选  ·  视频可逐帧预览"
+                            android:textSize="12sp"
+                            android:textColor="#E3F4FF" />
+
+                        <LinearLayout
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="20dp">
+                            <TextView
+                                android:id="@+id/pickPhotos"
+                                style="@style/Action"
+                                android:layout_width="110dp"
+                                android:layout_height="48dp"
+                                android:drawableStart="@drawable/ic_photo"
+                                android:paddingHorizontal="22dp"
+                                android:text="照片" />
+                            <TextView
+                                android:id="@+id/pickClip"
+                                style="@style/Action"
+                                android:layout_width="110dp"
+                                android:layout_height="48dp"
+                                android:layout_marginStart="12dp"
+                                android:drawableStart="@drawable/ic_video"
+                                android:paddingHorizontal="22dp"
+                                android:text="视频" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- 播放实况照片的动态部分（仅当照片带视频时可用） -->
+                    <TextView
+                        android:id="@+id/btnPlay"
+                        android:layout_width="wrap_content"
+                        android:layout_height="40dp"
+                        android:layout_gravity="top|start"
+                        android:layout_margin="8dp"
+                        android:text="播放"
+                        android:textSize="13sp"
+                        android:textColor="#FFFFFF"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:background="@drawable/bg_float"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btnDetail"
+                        android:layout_width="wrap_content"
+                        android:layout_height="40dp"
+                        android:layout_gravity="top|end"
+                        android:layout_margin="8dp"
+                        android:visibility="gone"
+                        android:text="特写"
+                        android:textSize="13sp"
+                        android:textColor="#FFFFFF"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:background="@drawable/bg_float" />
+                </FrameLayout>
+
+                <!-- 普通视频模式：选择要高质量预览的精确帧 -->
                 <LinearLayout
-                    android:id="@+id/controls"
+                    android:id="@+id/videoFrameBar"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:paddingBottom="20dp" />
-            </ScrollView>
+                    android:layout_marginTop="8dp"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="6dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/videoFrameLabel"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="第 1 帧 · 00:00.000"
+                        android:textColor="#E6FFFFFF"
+                        android:textSize="11sp" />
+
+                    <SeekBar
+                        android:id="@+id/videoFrameSeek"
+                        android:layout_width="match_parent"
+                        android:layout_height="36dp"
+                        android:maxHeight="4dp"
+                        android:paddingHorizontal="13dp"
+                        android:contentDescription="视频帧"
+                        android:progressDrawable="@drawable/seek_track"
+                        android:thumb="@drawable/seek_thumb"
+                        android:splitTrack="false" />
+                </LinearLayout>
+
+                <!-- 选了多张照片时显示，点缩略图切换当前编辑的那张 -->
+                <HorizontalScrollView
+                    android:id="@+id/filmRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:scrollbars="none"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:id="@+id/filmstrip"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/editor"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:layout_marginTop="12dp"
+                android:orientation="vertical">
+
+                <LinearLayout
+                    android:id="@+id/rail"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:padding="5dp"
+                    android:orientation="horizontal" />
+
+                <ScrollView
+                    android:id="@+id/scroll"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:layout_marginTop="10dp"
+                    android:clipToOutline="true"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:id="@+id/controls"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingBottom="20dp" />
+                </ScrollView>
+            </LinearLayout>
         </LinearLayout>
 
         <TextView
             android:id="@+id/status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingStart="18dp"
-            android:paddingEnd="18dp"
+            android:paddingHorizontal="7dp"
+            android:paddingTop="7dp"
             android:paddingBottom="8dp"
-            android:textColor="#80FFFFFF"
-            android:textSize="10.5sp"
+            android:textColor="#C2D1E3"
+            android:textSize="11sp"
             android:maxLines="2"
             android:ellipsize="end" />
     </LinearLayout>

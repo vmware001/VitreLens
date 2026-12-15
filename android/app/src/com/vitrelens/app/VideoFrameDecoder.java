@@ -32,16 +32,16 @@ class VideoFrameDecoder {
     /** 按文件复用；同一时间只有一个视频在预览，所以静态单例足够 */
     private static Session session;
 
-    static synchronized Bitmap decode(File file, long targetUs, int maxDimension) throws Exception {
+    static synchronized Bitmap decode(File file, long targetUs, int maxDimension, boolean indexed) throws Exception {
         String key = file.getAbsolutePath() + '|' + file.length() + '|' + file.lastModified();
         Session s = session;
         if (s == null || !s.key.equals(key)) {
-            if (s != null) s.close();
+            if (s != null) close();
             s = new Session(file, key);
             session = s;
         }
         try {
-            return s.decodeFrame(targetUs, maxDimension);
+            return s.decodeFrame(targetUs, maxDimension, indexed);
         } catch (Throwable t) {
             // flush/seek 在个别解码器上会把复用状态弄坏；丢掉重建一次再试，失败才真的报错。
             try { s.close(); } catch (Throwable ignored) { }
@@ -49,8 +49,9 @@ class VideoFrameDecoder {
             Session fresh = new Session(file, key);
             session = fresh;
             try {
-                return fresh.decodeFrame(targetUs, maxDimension);
+                return fresh.decodeFrame(targetUs, maxDimension, indexed);
             } catch (Throwable t2) {
+                close();
                 t2.addSuppressed(t);
                 throw t2;
             }
@@ -113,8 +114,16 @@ class VideoFrameDecoder {
                     getInt(fmt, MediaFormat.KEY_COLOR_TRANSFER, 0),
                     getInt(fmt, MediaFormat.KEY_COLOR_RANGE, 0));
             ex.selectTrack(track);
-            dec = VideoWatermark.openDecoder(mime, fmt);
-            dec.start();
+            MediaCodec codec = null;
+            try {
+                codec = VideoWatermark.openDecoder(mime, fmt);
+                codec.start();
+                dec = codec;
+            } catch (RuntimeException e) {
+                if (codec != null) codec.release();
+                ex.release();
+                throw e;
+            }
         }
 
         /** 上次返回帧的时间戳；只有目标在它后面时才可能顺序前进 */
@@ -124,22 +133,25 @@ class VideoFrameDecoder {
         /** 允许顺序前进的最大跨度：跨度太大时重新 seek 反而更省 */
         private static final long FORWARD_MAX_US = 4_000_000L;
 
-        Bitmap decodeFrame(long targetUs, int maxDimension) throws Exception {
+        Bitmap decodeFrame(long targetUs, int maxDimension, boolean indexed) throws Exception {
             // 帧滑块大多数时候是连续向前拖：这时不要 seek+flush 从关键帧重放，
             // 直接从当前解码位置继续解新增的几帧（313 帧长 GOP 视频上，单次跳帧从 2s 级降到几十 ms）。
             if (positionValid && !atEos && targetUs > lastReturnedPts
                     && targetUs - lastReturnedPts <= FORWARD_MAX_US) {
-                Bitmap forward = decodeLoop(targetUs, maxDimension, false);
+                Bitmap forward = decodeLoop(targetUs, maxDimension, false, indexed);
                 if (forward != null) return forward;
             }
-            return decodeLoop(targetUs, maxDimension, true);
+            Bitmap frame = decodeLoop(targetUs, maxDimension, true, indexed);
+            // Some codecs shift timestamps or drop a sample. Fall back to nearest-frame search.
+            if (frame == null && indexed) return decodeLoop(targetUs, maxDimension, true, false);
+            return frame;
         }
 
         /**
          * @param seek true = 先 seek 到目标前一个关键帧并 flush；false = 从当前解码位置继续往前解
          * @return 解码结果；顺序模式下若发现位置已越过目标（需要 seek）返回 null，由调用方重来
          */
-        private Bitmap decodeLoop(long targetUs, int maxDimension, boolean seek) throws Exception {
+        private Bitmap decodeLoop(long targetUs, int maxDimension, boolean seek, boolean indexed) throws Exception {
             if (seek) {
                 ex.seekTo(Math.max(0, targetUs), MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
                 dec.flush();
@@ -156,18 +168,23 @@ class VideoFrameDecoder {
             long maxFeedAheadUs = 400_000L;
             long feedAheadUs = seek ? 200_000L : 34_000L;
 
+            MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+            boolean waitForOutput = false;
+            int drainTimeouts = 0;
             while (!outputDone) {
                 if (++guard > 8000) throw new RuntimeException("单帧解码超时");
 
                 // 先把 decoder 里现成的输出取完，避免还有帧没出来时又喂进后面的样本
-                MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
-                int oi = dec.dequeueOutputBuffer(bi, 10000);
+                // Avoid a 10 ms stall for every sample between the sync frame and the target.
+                int oi = dec.dequeueOutputBuffer(bi, inputDone || waitForOutput ? 10000 : 0);
+                waitForOutput = false;
                 if (oi >= 0) {
                     long pts = bi.presentationTimeUs;
                     boolean eos = (bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     Image img = null;
                     try {
-                        img = dec.getOutputImage(oi);
+                        // Indexed seeks can discard intermediate frames without mapping YUV planes.
+                        if (!indexed || pts == targetUs) img = dec.getOutputImage(oi);
                         // 顺序模式下已经返回过的帧不再考虑，避免重复转换
                         if (img != null && pts > lastReturnedPts) {
                             boolean take;
@@ -189,7 +206,8 @@ class VideoFrameDecoder {
                         if (img != null) img.close();
                         dec.releaseOutputBuffer(oi, false);
                     }
-                    if (pts > targetUs && best != null) outputDone = true;
+                    if (indexed && pts > targetUs) return null;
+                    if (pts >= targetUs && best != null) outputDone = true;
                     if (eos) {
                         atEos = true;
                         outputDone = true;
@@ -199,19 +217,23 @@ class VideoFrameDecoder {
 
                 // 没有输出：需要继续喂输入
                 if (inputDone) {
+                    // EOS may be queued before the decoder has delivered its last B-frames.
+                    if (oi != MediaCodec.INFO_TRY_AGAIN_LATER || ++drainTimeouts < 25) continue;
                     if (best != null) {
                         outputDone = true;
                         continue;
                     }
-                    if (!seek) return null;   // 顺序位置已越过目标，让调用方重新 seek
+                    if (!seek || indexed) return null;
                     throw new RuntimeException("这一帧解码失败");
                 }
                 long nextPts = ex.getSampleTime();
                 if (nextPts < 0) {
-                    int ii = dec.dequeueInputBuffer(10000);
+                    int ii = dec.dequeueInputBuffer(1000);
+                    waitForOutput = ii < 0;
                     if (ii >= 0) {
                         dec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         inputDone = true;
+                        atEos = true;
                     } else if (best != null) {
                         outputDone = true;
                     }
@@ -219,7 +241,8 @@ class VideoFrameDecoder {
                 }
                 boolean canFeed = nextPts <= targetUs + feedAheadUs || feedAheadUs >= maxFeedAheadUs;
                 if (canFeed) {
-                    int ii = dec.dequeueInputBuffer(10000);
+                    int ii = dec.dequeueInputBuffer(1000);
+                    waitForOutput = ii < 0;
                     if (ii >= 0) {
                         ByteBuffer ib = dec.getInputBuffer(ii);
                         if (ib == null) throw new RuntimeException("解码器输入缓冲不可用");
@@ -246,7 +269,7 @@ class VideoFrameDecoder {
             }
 
             if (best == null) {
-                if (!seek) return null;   // 顺序位置已越过目标，让调用方重新 seek
+                if (!seek || indexed) return null;
                 throw new RuntimeException("这一帧解码失败");
             }
             lastReturnedPts = bestPts;

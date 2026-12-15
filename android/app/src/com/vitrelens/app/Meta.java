@@ -63,7 +63,9 @@ class Meta {
         if (b0 < 0 || b1 < 0) { in.close(); return m; }
 
         if (b0 != 0xFF || b1 != 0xD8) {
-            // 不是 JPEG：按 HEIF/HEIC 处理（EXIF 塞在 meta→iloc 的 Exif 项里）
+            // PNG has no HEIF boxes. Avoid buffering the entire file for an empty result.
+            if (b0 == 0x89 && b1 == 0x50) { in.close(); return m; }
+            // HEIF/HEIC 的 EXIF 塞在 meta→iloc 的 Exif 项里
             byte[] all = readAll(in, b0, b1);
             in.close();
             return parseHeif(all);

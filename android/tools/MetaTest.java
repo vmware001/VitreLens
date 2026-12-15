@@ -293,7 +293,30 @@ public class MetaTest {
                 "EOI + 增益图 + 新视频 = 文件长度（尾部无残留）");
     }
 
+    static void testMediaBudgets() throws Exception {
+        int[] preview = ImageSize.fit(16000, 12000, 1600, 56000000);
+        chk(preview[0] == 1600 && preview[1] == 1200, "大图预览限制长边，保持纵横比");
+        int[] portrait = ImageSize.fit(12000, 16000, 1600, 56000000);
+        chk(portrait[0] == preview[1] && portrait[1] == preview[0], "旋转后的尺寸");
+        int[] small = ImageSize.fit(101, 33, 132, Long.MAX_VALUE);
+        chk(small[0] == 101 && small[1] == 33, "缩略图不放大小图");
+        int[] full = ImageSize.fit(16000, 12000, Integer.MAX_VALUE, 48000000);
+        chk(full[0] == 8000 && full[1] == 6000, "导出独立使用像素预算");
+        int[] wide = ImageSize.fit(100000, 1, 384, 100000);
+        chk(wide[0] == 384 && wide[1] == 1, "全景图高度至少一个像素");
+        chk(ImageSize.sample(16000, 12000, preview) == 8, "BitmapFactory 降采样保留目标分辨率");
+        byte[] png = new byte[2 * 1024 * 1024];
+        png[0] = (byte) 0x89;
+        png[1] = 0x50;
+        ByteArrayInputStream input = new ByteArrayInputStream(png);
+        Meta result = Meta.parse(input, png.length);
+        chk(result.segs.isEmpty() && input.available() > png.length / 2, "PNG 元数据检查仅读取文件头");
+    }
+
     public static void main(String[] args) throws Exception {
+        testMediaBudgets();
+        if (fail > 0) throw new AssertionError("媒体处理测试失败");
+
         File dir = new File(args.length > 0 ? args[0] : "reference");
         if (!dir.isDirectory()) dir = new File("../reference");
         // 样张是用户自己的照片，不进仓库；没有样张时整体跳过而不是报失败

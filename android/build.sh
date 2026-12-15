@@ -61,7 +61,7 @@ PYBIN="$PYBIN0"
 echo "== 单元测试：元数据重组 =="
 mkdir -p build/test
 "$JAVA_HOME/bin/javac.exe" -encoding UTF-8 -nowarn -d build/test \
-  app/src/com/vitrelens/app/Meta.java tools/MetaTest.java
+  app/src/com/vitrelens/app/Meta.java app/src/com/vitrelens/app/ImageSize.java tools/MetaTest.java
 "$JAVA_HOME/bin/java.exe" -cp build/test com.vitrelens.app.MetaTest "$PWD/../reference" \
   > build/test.log 2>&1 || { tail -30 build/test.log; echo "!! 单元测试失败"; exit 1; }
 tail -3 build/test.log

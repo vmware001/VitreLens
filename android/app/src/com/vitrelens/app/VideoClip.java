@@ -19,14 +19,16 @@ class VideoClip {
     final int rotation;
     final int frameCount;
     final long durationUs;
+    private final long[] presentationTimes;
 
     private VideoClip(File file, int width, int height, int rotation,
-                      int frameCount, long durationUs) {
+                      int frameCount, long durationUs, long[] presentationTimes) {
         this.file = file;
         this.width = width;
         this.height = height;
         this.rotation = rotation;
         this.frameCount = Math.max(1, frameCount);
+        this.presentationTimes = presentationTimes;
         this.durationUs = Math.max(1L, durationUs);
     }
 
@@ -72,6 +74,9 @@ class VideoClip {
         // 帧数不从时长猜：直接读样本表。只遍历索引、不解码，长视频也比逐帧解码快得多。
         MediaExtractor ex = new MediaExtractor();
         int actualCount = 0;
+        // Reuse the sample scan for frame-accurate seeks, including variable frame rates.
+        // Limit the index to 8 MiB. Longer clips keep the duration-based approximation.
+        long[] times = new long[Math.min(65536, Math.max(256, count))];
         long lastPts = 0;
         try {
             ex.setDataSource(cache.getAbsolutePath());
@@ -88,7 +93,12 @@ class VideoClip {
             while (true) {
                 long pts = ex.getSampleTime();
                 if (pts < 0) break;
-                lastPts = pts;
+                if (times != null && actualCount == times.length) {
+                    times = times.length >= 1048576 ? null
+                            : java.util.Arrays.copyOf(times, Math.min(1048576, times.length * 2));
+                }
+                if (times != null) times[actualCount] = pts;
+                lastPts = Math.max(pts, lastPts);
                 actualCount++;
                 if (!ex.advance()) break;
             }
@@ -97,7 +107,9 @@ class VideoClip {
         }
         if (actualCount > 0) count = actualCount;
         if (duration <= 0) duration = lastPts + 1;
-        return new VideoClip(cache, w, h, rotation, count, duration);
+        if (actualCount == 0) times = null;
+        if (times != null) java.util.Arrays.sort(times, 0, actualCount); // B-frames
+        return new VideoClip(cache, w, h, rotation, count, duration, times);
     }
 
     private static int intMeta(MediaMetadataRetriever mm, int key, int fallback) {
@@ -111,6 +123,7 @@ class VideoClip {
 
     long timeUsForFrame(int index) {
         int i = Math.max(0, Math.min(frameCount - 1, index));
+        if (presentationTimes != null) return presentationTimes[i];
         if (frameCount <= 1) return 0;
         long t = durationUs * i / (frameCount - 1);
         return Math.max(0, Math.min(durationUs - 1, t));
@@ -118,6 +131,6 @@ class VideoClip {
 
     /** 直接走 MediaCodec，兼容 MediaMetadataRetriever 无法解码的 HLG / 特殊封装。 */
     Bitmap frameAt(long timeUs, int maxDimension) throws Exception {
-        return VideoFrameDecoder.decode(file, timeUs, maxDimension);
+        return VideoFrameDecoder.decode(file, timeUs, maxDimension, presentationTimes != null);
     }
 }

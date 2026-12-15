@@ -137,6 +137,12 @@ class VideoWatermark {
         }
     }
 
+    static final class DecoderUnavailable extends Exception {
+        DecoderUnavailable(String mime, Throwable cause) {
+            super("当前设备无法解码这段视频（" + mime + "）", cause);
+        }
+    }
+
     private static final class SurfacePathException extends Exception {
         SurfacePathException(Throwable cause) { super(cause); }
     }
@@ -412,6 +418,8 @@ class VideoWatermark {
             encSurface.release();
             ex.release();
             if (surfaceDecode) throw new SurfacePathException(t);
+            // Resizing the encoder cannot change the source format passed to the decoder.
+            if (dec == null) throw new DecoderUnavailable(vMime, t);
             throw new RuntimeException("解码器初始化失败", t);
         }
 
