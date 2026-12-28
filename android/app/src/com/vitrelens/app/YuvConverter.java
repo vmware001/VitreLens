@@ -2,6 +2,7 @@ package com.vitrelens.app;
 
 import android.graphics.Bitmap;
 import android.media.Image;
+import android.media.MediaFormat;
 
 import java.nio.ByteBuffer;
 
@@ -41,9 +42,6 @@ final class YuvConverter {
     private static final int XFER_ST2084 = 6;   // PQ
     private static final int XFER_HLG = 7;
 
-    // MediaFormat.COLOR_RANGE_*
-    private static final int RANGE_FULL = 2;
-
     private final int yScale;   // 亮度缩放：limited 1192 / full 1024
     private final int yOffset;  // 亮度黑电平：limited 16 / full 0
     private final int rCr, gCb, gCr, bCb;
@@ -66,7 +64,8 @@ final class YuvConverter {
      *        用于输出 HDR 视频：像素里存的就是 HLG 编码值，配合 HLG 标签交给播放器还原。
      */
     YuvConverter(int colorStandard, int colorTransfer, int colorRange, boolean keepHdrSignal) {
-        boolean full = colorRange == RANGE_FULL;
+        // Unspecified range keeps the limited-range video default.
+        boolean full = colorRange == MediaFormat.COLOR_RANGE_FULL;
         int std = colorStandard;
 
         // 未标注时按 BT.709 处理：现在绝大多数是 HD 以上素材，
@@ -232,7 +231,7 @@ final class YuvConverter {
     }
 
     /** 每个工作线程只写自己负责的行，读取共享 YUV，写回互不重叠的 ARGB 区域。 */
-    private void convertRows(ByteBuffer yB, ByteBuffer uB, ByteBuffer vB,
+    void convertRows(ByteBuffer yB, ByteBuffer uB, ByteBuffer vB,
                              int yRow, int yPix, int uRow, int uPix, int vRow, int vPix,
                              int[] scratch, int W, int H, int fromY, int toY) {
         int cw = (W + 1) / 2;
@@ -348,7 +347,7 @@ final class YuvConverter {
         b.get(line, 0, n);
     }
 
-    private void convertRowsScaled(ByteBuffer yB, ByteBuffer uB, ByteBuffer vB,
+    void convertRowsScaled(ByteBuffer yB, ByteBuffer uB, ByteBuffer vB,
                                    int yRow, int yPix, int uRow, int uPix, int vRow, int vPix,
                                    int[] scratch, int srcW, int srcH, int dstW, int dstH,
                                    int fromY, int toY, int[] x0, int[] x1, int[] fx) {
