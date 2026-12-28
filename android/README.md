@@ -1,18 +1,24 @@
 # VitreLens（Android 端）
 
-滑动切换编辑面板，轻点预设就能对比水印的清晰度、折射和色散。以下为 v2.57 模拟器实录。
+![清透水印下的绿叶，叶脉在玻璃边缘弯折](../docs/preview/botanical.jpg)
+
+## 清透与磨砂
+
+同一张壁纸、同一处水印。观察左侧的叶尖，清透模式保留了叶脉的纹理，磨砂模式让文字更醒目。
+
+| 清透 · 局部 | 磨砂 · 局部 |
+| :---: | :---: |
+| ![叶尖穿过清透水印时发生折射](../docs/preview/leaves-clear.jpg) | ![磨砂水印柔化了文字背后的叶脉](../docs/preview/leaves-frost.jpg) |
+
+## Android 界面与操作
 
 <p align="center">
-  <img src="../docs/preview/home.png" width="32%" alt="Android 首页，导入照片或视频">
-  <img src="../docs/preview/interaction.gif" width="32%" alt="滑动标签并切换磨砂、厚玻璃和常规预设的实录">
-  <img src="../docs/preview/regular.png" width="32%" alt="玻璃设置页，预览日落场景上的常规水印">
+  <img src="../docs/preview/home.png" width="32%" alt="首页，导入照片或视频">
+  <img src="../docs/preview/interaction.gif" width="32%" alt="绿叶壁纸上切换清透与磨砂预设，滑动查看版式">
+  <img src="../docs/preview/coast.png" width="32%" alt="山海倒影上的磨砂水印预览">
 </p>
 
-| 日落原图 · 局部 | 厚玻璃导出 · 相同区域 |
-| :---: | :---: |
-| ![日落与水面反光](../docs/preview/Sunset.jpg) | ![玻璃边缘折射出天空的颜色，水面倒影出现色散](../docs/preview/thick.jpg) |
-
-示例取自项目自带的日落场景，拍摄参数为演示填写。点击图片可查看大图。
+成片由 Android v2.57 导出，界面在模拟器中录制。水印里的拍摄参数和时间为演示填写。
 
 ## 动态照片与 HDR
 
