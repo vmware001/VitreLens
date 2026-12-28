@@ -3,6 +3,8 @@ package com.vitrelens.app;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
+import android.graphics.Rect;
+import android.media.Image;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
@@ -24,8 +26,8 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 
 /**
- * 视频 GPU 合成器。SDR AVC 可使用 SurfaceTexture 外部纹理，其他输入上传 CPU 转换后的位图。
- * 两条路径共享模糊、玻璃、文字覆盖与编码器 Surface。自动文字颜色仅回读 8x4 亮度样本。
+ * 视频 GPU 合成器。支持外部纹理、YUV 三平面与 CPU 位图输入。
+ * 三条路径共享模糊、玻璃、文字覆盖与编码器 Surface。自动文字颜色仅回读 8x4 亮度样本。
  */
 final class GpuVideoCompositor {
 
@@ -42,7 +44,7 @@ final class GpuVideoCompositor {
     private static final String COPY_FRAG = "precision mediump float;\n"
             + "varying vec2 v_uv;\n"
             + "uniform sampler2D u_tex;\n"
-            + "void main(){ gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }\n";
+            + "void main(){ gl_FragColor = vec4(texture2D(u_tex, vec2(v_uv.x,1.0-v_uv.y)).rgb, 1.0); }\n";
 
     /** 文字覆盖层：预乘 alpha，直接混合 */
     private static final String OVERLAY_FRAG = "precision mediump float;\n"
@@ -51,25 +53,15 @@ final class GpuVideoCompositor {
             + "void main(){ gl_FragColor = texture2D(u_tex, v_uv); }\n";
 
     private static final String OES_FRAG = "#extension GL_OES_EGL_image_external : require\n"
-            + "precision mediump float;\n"
+            + "precision highp float;\n"
             + "varying vec2 v_uv;\n"
             + "uniform samplerExternalOES u_tex;\n"
             + "uniform mat4 u_texMatrix;\n"
-            + "uniform int u_rotation;\n"
             + "void main(){\n"
-            + "  vec2 uv=v_uv-0.5;\n"
-            + "  if(u_rotation==90) uv=vec2(-uv.y,uv.x);\n"
-            + "  else if(u_rotation==180) uv=-uv;\n"
-            + "  else if(u_rotation==270) uv=vec2(uv.y,-uv.x);\n"
-            + "  vec2 p=uv+0.5;\n"
-            + "  gl_FragColor=texture2D(u_tex,(u_texMatrix*vec4(p,0.0,1.0)).xy);\n"
+            + "  gl_FragColor=texture2D(u_tex,(u_texMatrix*vec4(v_uv.x,1.0-v_uv.y,0.0,1.0)).xy);\n"
             + "}\n";
 
-    private static final String LUMA_FRAG = "#extension GL_OES_EGL_image_external : require\n"
-            + "precision highp float;\n"
-            + "uniform samplerExternalOES u_tex;\n"
-            + "uniform mat4 u_texMatrix;\n"
-            + "uniform int u_rotation;\n"
+    private static final String LUMA_FRAG = "uniform mat4 u_texMatrix;\n"
             + "uniform vec4 u_panel;\n"
             + "uniform vec2 u_res;\n"
             + "void main(){\n"
@@ -81,11 +73,8 @@ final class GpuVideoCompositor {
             + "  float y1=min(u_res.y,floor(u_panel.y+u_panel.w));\n"
             + "  float px=x0+floor((x1-x0)*(2.0*gx+1.0)/16.0);\n"
             + "  float py=y0+floor((y1-y0)*(2.0*gy+1.0)/8.0);\n"
-            + "  vec2 uv=vec2((px+0.5)/u_res.x,1.0-(py+0.5)/u_res.y)-0.5;\n"
-            + "  if(u_rotation==90) uv=vec2(-uv.y,uv.x);\n"
-            + "  else if(u_rotation==180) uv=-uv;\n"
-            + "  else if(u_rotation==270) uv=vec2(uv.y,-uv.x);\n"
-            + "  gl_FragColor=vec4(texture2D(u_tex,(u_texMatrix*vec4(uv+0.5,0.0,1.0)).xy).rgb,1.0);\n"
+            + "  vec2 uv=(vec2(px,py)+0.5)/u_res;\n"
+            + "  gl_FragColor=vec4(texture2D(u_tex,(u_texMatrix*vec4(uv,0.0,1.0)).xy).rgb,1.0);\n"
             + "}\n";
 
     private static final int EGL_RECORDABLE_ANDROID = 0x3142;
@@ -96,13 +85,16 @@ final class GpuVideoCompositor {
 
     private final int outW, outH;
 
+    private int planeProgram, planeFbo, planePos, planeRows, planeSteps, planeRegion, planeRotation;
+    private final int[] planes = new int[3], strides = new int[3], steps = new int[3], heights = new int[3];
+    private final float[] rotationMatrix = new float[16];
     private int glassProgram, glassVert, glassFrag;
-    private int copyProgram, overlayProgram, oesProgram, lumaProgram;
+    private int copyProgram, overlayProgram, lumaProgram;
     private int oesTexture;
     private int lumaTexture, lumaFbo;
-    private int uOesTex, uOesMatrix, uOesRotation, aOesPos;
-    private int uLumaTex, uLumaPanel, uLumaRes, uLumaMatrix, uLumaRotation, aLumaPos;
-    private int surfaceRotation;
+    private int uGlassMatrix, uCopyMatrix;
+    private int uLumaTex, uLumaPanel, uLumaRes, uLumaMatrix, aLumaPos;
+    private final boolean direct;
     private SurfaceTexture decoderTexture;
     private Surface decoderSurface;
     private HandlerThread frameThread;
@@ -110,7 +102,7 @@ final class GpuVideoCompositor {
     private final Object frameLock = new Object();
     private boolean framePending;
     private boolean frameClosed;
-    private float[] oesMatrix = new float[16];
+    private final float[] oesMatrix = new float[16];
     private final ByteBuffer lumaReadback = ByteBuffer.allocateDirect(4 * 8 * 4)
             .order(ByteOrder.nativeOrder());
     private int quadBuf;
@@ -158,7 +150,8 @@ final class GpuVideoCompositor {
         }
     }
 
-    GpuVideoCompositor(Context ctx, Surface encoderSurface, int outW, int outH) throws Exception {
+    GpuVideoCompositor(Context ctx, Surface encoderSurface, int outW, int outH, boolean direct) throws Exception {
+        this.direct = direct;
         this.outW = Math.max(2, outW);
         this.outH = Math.max(2, outH);
         String vert = readRaw(ctx, R.raw.glass_vert);
@@ -167,7 +160,7 @@ final class GpuVideoCompositor {
         try {
             String r = GLES20.glGetString(GLES20.GL_RENDERER);
             rendererName = r == null ? "unknown" : r;
-            buildGlassProgram(vert, frag);
+            buildGlassProgram(vert, direct ? "#define EXTERNAL_PHOTO\n" + frag : frag);
             buildAuxPrograms();
             createTextures();
         } catch (Throwable t) {
@@ -177,14 +170,14 @@ final class GpuVideoCompositor {
     }
 
     String backendLabel() {
-        return "GPU直通(" + rendererName + ")";
+        return "GPU合成(" + rendererName + ")";
     }
 
     /** CPU 侧调用墙钟时间，包含驱动同步等待。 */
     String statsLine() {
         int n = Math.max(1, frames);
         return String.format(java.util.Locale.US,
-                "GL 调用墙钟 %s（ms/帧）：上传 %.1f，Surface 等帧/转换 %.1f，亮度采样 %.1f，模糊 %.1f，玻璃 %.1f，覆盖 %.1f，交换 %.1f。系统 GPU 利用率未提供",
+                "GL 调用墙钟 %s（ms/帧）：上传及转色 %.1f，Surface 等帧 %.1f，亮度采样 %.1f，模糊 %.1f，玻璃 %.1f，覆盖 %.1f，交换 %.1f。系统 GPU 利用率未提供",
                 rendererName, upNs / 1e6 / n, surfaceNs / 1e6 / n, lumaNs / 1e6 / n,
                 blurNs / 1e6 / n, glassNs / 1e6 / n, overlayNs / 1e6 / n, swapNs / 1e6 / n);
     }
@@ -267,6 +260,7 @@ final class GpuVideoCompositor {
         glassProgram = link(glassVert, glassFrag);
         glassVert = glassFrag = 0;
         aPos = GLES20.glGetAttribLocation(glassProgram, "a_pos");
+        uGlassMatrix = GLES20.glGetUniformLocation(glassProgram, "u_texMatrix");
         uPhoto = GLES20.glGetUniformLocation(glassProgram, "u_photo");
         uBlur = GLES20.glGetUniformLocation(glassProgram, "u_blur");
         uBlur2 = GLES20.glGetUniformLocation(glassProgram, "u_blur2");
@@ -295,9 +289,10 @@ final class GpuVideoCompositor {
 
     private void buildAuxPrograms() {
         int v1 = compile(GLES20.GL_VERTEX_SHADER, VERT);
-        int f1 = compile(GLES20.GL_FRAGMENT_SHADER, COPY_FRAG);
+        int f1 = compile(GLES20.GL_FRAGMENT_SHADER, direct ? OES_FRAG : COPY_FRAG);
         copyProgram = link(v1, f1);
         aCopyPos = GLES20.glGetAttribLocation(copyProgram, "a_pos");
+        uCopyMatrix = GLES20.glGetUniformLocation(copyProgram, "u_texMatrix");
         uCopyTex = GLES20.glGetUniformLocation(copyProgram, "u_tex");
 
         int v2 = compile(GLES20.GL_VERTEX_SHADER, VERT);
@@ -323,23 +318,17 @@ final class GpuVideoCompositor {
     }
 
     private void buildSurfacePrograms() {
-        int v3 = compile(GLES20.GL_VERTEX_SHADER, VERT);
-        int f3 = compile(GLES20.GL_FRAGMENT_SHADER, OES_FRAG);
-        oesProgram = link(v3, f3);
-        aOesPos = GLES20.glGetAttribLocation(oesProgram, "a_pos");
-        uOesTex = GLES20.glGetUniformLocation(oesProgram, "u_tex");
-        uOesMatrix = GLES20.glGetUniformLocation(oesProgram, "u_texMatrix");
-        uOesRotation = GLES20.glGetUniformLocation(oesProgram, "u_rotation");
-
         int v4 = compile(GLES20.GL_VERTEX_SHADER, VERT);
-        int f4 = compile(GLES20.GL_FRAGMENT_SHADER, LUMA_FRAG);
+        String header = direct
+                ? "#extension GL_OES_EGL_image_external : require\nprecision highp float;\nuniform samplerExternalOES u_tex;\n"
+                : "precision highp float;\nuniform sampler2D u_tex;\n";
+        int f4 = compile(GLES20.GL_FRAGMENT_SHADER, header + LUMA_FRAG);
         lumaProgram = link(v4, f4);
         aLumaPos = GLES20.glGetAttribLocation(lumaProgram, "a_pos");
         uLumaTex = GLES20.glGetUniformLocation(lumaProgram, "u_tex");
         uLumaPanel = GLES20.glGetUniformLocation(lumaProgram, "u_panel");
         uLumaRes = GLES20.glGetUniformLocation(lumaProgram, "u_res");
         uLumaMatrix = GLES20.glGetUniformLocation(lumaProgram, "u_texMatrix");
-        uLumaRotation = GLES20.glGetUniformLocation(lumaProgram, "u_rotation");
 
         int[] t = new int[2];
         GLES20.glGenTextures(2, t, 0);
@@ -348,14 +337,103 @@ final class GpuVideoCompositor {
         bindLinear(lumaTexture);
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 8, 4, 0,
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+        int[] f = new int[1];
+        GLES20.glGenFramebuffers(1, f, 0);
+        lumaFbo = f[0];
+        if (!direct) return;
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+    }
+
+    void preparePlanes(Context context, YuvConverter color, int rotation) throws Exception {
+        buildSurfacePrograms();
+        planeProgram = link(compile(GLES20.GL_VERTEX_SHADER, VERT),
+                compile(GLES20.GL_FRAGMENT_SHADER, readRaw(context, R.raw.video_yuv)));
+        GLES20.glUseProgram(planeProgram);
+        planePos = GLES20.glGetAttribLocation(planeProgram, "a_pos");
+        planeRows = GLES20.glGetUniformLocation(planeProgram, "u_rows");
+        planeSteps = GLES20.glGetUniformLocation(planeProgram, "u_steps");
+        planeRegion = GLES20.glGetUniformLocation(planeProgram, "u_region");
+        planeRotation = GLES20.glGetUniformLocation(planeProgram, "u_rotation");
+        android.opengl.Matrix.setRotateM(rotationMatrix, 0, -rotation, 0f, 0f, 1f);
+        GLES20.glUniformMatrix4fv(planeRotation, 1, false, rotationMatrix, 0);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(planeProgram, "u_output"), outW, outH);
+        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(planeProgram, "u_coeff"),
+                1, false, color.sdrMatrix(), 0);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(planeProgram, "u_black"), color.sdrOffset());
+        GLES20.glGenTextures(3, planes, 0);
+        String[] names = {"u_y", "u_u", "u_v"};
+        for (int i = 0; i < 3; i++) {
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(planeProgram, names[i]), i);
+            bindLinear(planes[i]);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texPhoto);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, outW, outH, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
         int[] f = new int[1];
         GLES20.glGenFramebuffers(1, f, 0);
-        lumaFbo = f[0];
+        planeFbo = f[0];
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, planeFbo);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, texPhoto, 0);
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE)
+            throw new IllegalStateException("GPU YUV framebuffer unavailable");
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+    }
+
+    void uploadPlanes(Image image) {
+        long start = System.nanoTime();
+        if (image == null || image.getFormat() != android.graphics.ImageFormat.YUV_420_888)
+            throw new IllegalArgumentException("Expected 8-bit YUV420");
+        Rect crop = image.getCropRect();
+        Image.Plane[] data = image.getPlanes();
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        for (int i = 0; i < 3; i++) {
+            ByteBuffer bytes = data[i].getBuffer().duplicate();
+            int stride = data[i].getRowStride();
+            steps[i] = data[i].getPixelStride();
+            int h = i == 0 ? crop.bottom : (crop.bottom + 1) / 2;
+            int width = i == 0 ? crop.right : (crop.right + 1) / 2;
+            int tail = (width - 1) * steps[i] + 1;
+            if (!bytes.isDirect() || tail > stride || (long)(h - 1) * stride + tail > bytes.remaining())
+                throw new IllegalArgumentException("Unsupported YUV plane layout");
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, planes[i]);
+            if (strides[i] != stride || heights[i] != h) {
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, stride, h, 0,
+                        GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, null);
+                strides[i] = stride;
+                heights[i] = h;
+            }
+            // Android only guarantees bytes through the last pixel, not final row padding.
+            int rows = bytes.remaining() >= (long)stride * h ? h : h - 1;
+            if (rows > 0) GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, stride, rows,
+                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes);
+            if (rows < h) {
+                bytes.position(bytes.position() + rows * stride);
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, rows, tail, 1,
+                        GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes);
+            }
+        }
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, planeFbo);
+        GLES20.glViewport(0, 0, outW, outH);
+        GLES20.glUseProgram(planeProgram);
+        GLES20.glUniform3f(planeRows, strides[0], strides[1], strides[2]);
+        GLES20.glUniform3f(planeSteps, steps[0], steps[1], steps[2]);
+        GLES20.glUniform4f(planeRegion, crop.left, crop.top, crop.width(), crop.height());
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadBuf);
+        GLES20.glEnableVertexAttribArray(planePos);
+        GLES20.glVertexAttribPointer(planePos, 2, GLES20.GL_FLOAT, false, 0, 0);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        if (GLES20.glGetError() != GLES20.GL_NO_ERROR) throw new RuntimeException("GPU YUV conversion failed");
+        upNs += System.nanoTime() - start;
     }
 
     private void createTextures() {
@@ -386,11 +464,6 @@ final class GpuVideoCompositor {
         if (decoderSurface != null) throw new IllegalStateException("decoder surface already created");
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("invalid decoder size");
         if (!EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) throw new RuntimeException("eglMakeCurrent 失败");
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texPhoto);
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, outW, outH, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
-        photoW = outW;
-        photoH = outH;
         buildSurfacePrograms();
         decoderTexture = new SurfaceTexture(oesTexture);
         decoderTexture.setDefaultBufferSize(width, height);
@@ -407,7 +480,7 @@ final class GpuVideoCompositor {
         return decoderSurface;
     }
 
-    /** Wait for one decoder output, then latch and normalize it on the EGL/GL owner thread. */
+    /** Wait for one decoder output, then latch it on the EGL/GL owner thread. */
     synchronized void awaitSurfaceFrame(int rotation) throws InterruptedException {
         if (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270)
             throw new IllegalArgumentException("rotation must be 0/90/180/270");
@@ -427,29 +500,24 @@ final class GpuVideoCompositor {
         if (!EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) throw new RuntimeException("eglMakeCurrent 失败");
         st.updateTexImage();
         st.getTransformMatrix(oesMatrix);
-        surfaceRotation = rotation;
+        // Top-left image coordinates → rotated decoder UV → SurfaceTexture crop.
+        // Share this transform across the glass, blur and luma draws.
+        android.opengl.Matrix.translateM(oesMatrix, 0, 0.5f, 0.5f, 0f);
+        if (rotation != 0) android.opengl.Matrix.rotateM(oesMatrix, 0, rotation, 0f, 0f, 1f);
+        android.opengl.Matrix.scaleM(oesMatrix, 0, 1f, -1f, 1f);
+        android.opengl.Matrix.translateM(oesMatrix, 0, -0.5f, -0.5f, 0f);
         surfaceNs += System.nanoTime() - startNs;
     }
 
-    private void normalizeSurfaceFrame() {
-        long startNs = System.nanoTime();
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, lumaFbo);
-        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
-                GLES20.GL_TEXTURE_2D, texPhoto, 0);
-        GLES20.glViewport(0, 0, outW, outH);
-        GLES20.glUseProgram(oesProgram);
+    private void bindSource(int sampler, int transform) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture);
-        GLES20.glUniform1i(uOesTex, 0);
-        GLES20.glUniformMatrix4fv(uOesMatrix, 1, false, oesMatrix, 0);
-        GLES20.glUniform1i(uOesRotation, surfaceRotation);
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadBuf);
-        GLES20.glEnableVertexAttribArray(aOesPos);
-        GLES20.glVertexAttribPointer(aOesPos, 2, GLES20.GL_FLOAT, false, 0, 0);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6);
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        if (GLES20.glGetError() != GLES20.GL_NO_ERROR) throw new RuntimeException("OES decoder frame draw failed");
-        surfaceNs += System.nanoTime() - startNs;
+        if (direct) {
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture);
+            GLES20.glUniformMatrix4fv(transform, 1, false, oesMatrix, 0);
+        } else {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texPhoto);
+        }
+        GLES20.glUniform1i(sampler, 0);
     }
 
     /** Match WatermarkPainter.measureLum with only a 4x8 RGBA readback. */
@@ -462,11 +530,11 @@ final class GpuVideoCompositor {
                 GLES20.GL_TEXTURE_2D, lumaTexture, 0);
         GLES20.glViewport(0, 0, 8, 4);
         GLES20.glUseProgram(lumaProgram);
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture);
-        GLES20.glUniform1i(uLumaTex, 0);
-        GLES20.glUniformMatrix4fv(uLumaMatrix, 1, false, oesMatrix, 0);
-        GLES20.glUniform1i(uLumaRotation, surfaceRotation);
+        bindSource(uLumaTex, uLumaMatrix);
+        if (!direct) {
+            android.opengl.Matrix.setIdentityM(oesMatrix, 0);
+            GLES20.glUniformMatrix4fv(uLumaMatrix, 1, false, oesMatrix, 0);
+        }
         GLES20.glUniform4f(uLumaPanel, layout.panel.x, layout.panel.y, layout.panel.w, layout.panel.h);
         GLES20.glUniform2f(uLumaRes, outW, outH);
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadBuf);
@@ -490,7 +558,6 @@ final class GpuVideoCompositor {
     /** Render a latched surface frame through the existing blur/glass/overlay stages. */
     void drawSurfaceFrame(WatermarkPainter.Panel panel, WatermarkPainter.Style style,
                           Bitmap overlay, int overlayX, int overlayY, long ptsUs) {
-        normalizeSurfaceFrame();
         drawPhotoTexture(panel, style, overlay, overlayX, overlayY, ptsUs);
     }
 
@@ -506,15 +573,14 @@ final class GpuVideoCompositor {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         GLES20.glViewport(0, 0, outW, outH);
         GLES20.glUseProgram(glassProgram);
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texPhoto);
-        GLES20.glUniform1i(uPhoto, 0);
+        bindSource(uPhoto, uGlassMatrix);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texBlur1);
-        GLES20.glUniform1i(uBlur, levels >= 1 ? 1 : 0);
+        // External and 2D samplers cannot alias unit 0, even for an inactive blur level.
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, direct && levels < 1 ? lumaTexture : texBlur1);
+        GLES20.glUniform1i(uBlur, direct || levels >= 1 ? 1 : 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texBlur2);
-        GLES20.glUniform1i(uBlur2, levels == 2 ? 2 : 0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, direct && levels < 2 ? lumaTexture : texBlur2);
+        GLES20.glUniform1i(uBlur2, direct || levels == 2 ? 2 : 0);
         bindQuadAndSetupCommon(panel, style);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6);
         long t2 = System.nanoTime();
@@ -531,6 +597,8 @@ final class GpuVideoCompositor {
             }
             drawOverlayQuad(overlayX, overlayY, overlayW, overlayH);
         }
+        if ((direct || planeProgram != 0) && GLES20.glGetError() != GLES20.GL_NO_ERROR)
+            throw new RuntimeException("OES frame rendering failed");
         long t3 = System.nanoTime();
         EGLExt.eglPresentationTimeANDROID(dpy, surf, ptsUs * 1000L);
         if (!EGL14.eglSwapBuffers(dpy, surf)) throw new RuntimeException("eglSwapBuffers 失败");
@@ -647,9 +715,7 @@ final class GpuVideoCompositor {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
         GLES20.glViewport(0, 0, w, h);
         GLES20.glUseProgram(copyProgram);
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texPhoto);
-        GLES20.glUniform1i(uCopyTex, 0);
+        bindSource(uCopyTex, uCopyMatrix);
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadBuf);
         GLES20.glEnableVertexAttribArray(aCopyPos);
         GLES20.glVertexAttribPointer(aCopyPos, 2, GLES20.GL_FLOAT, false, 0, 0);
@@ -714,10 +780,12 @@ final class GpuVideoCompositor {
             GLES20.glDeleteTextures(6, t, 0);
             int[] f = {fbo1, fbo2, lumaFbo};
             GLES20.glDeleteFramebuffers(3, f, 0);
+            if (planeProgram != 0) GLES20.glDeleteProgram(planeProgram);
+            if (planeFbo != 0) GLES20.glDeleteFramebuffers(1, new int[]{planeFbo}, 0);
+            GLES20.glDeleteTextures(3, planes, 0);
             if (glassProgram != 0) GLES20.glDeleteProgram(glassProgram);
             if (copyProgram != 0) GLES20.glDeleteProgram(copyProgram);
             if (overlayProgram != 0) GLES20.glDeleteProgram(overlayProgram);
-            if (oesProgram != 0) GLES20.glDeleteProgram(oesProgram);
             if (lumaProgram != 0) GLES20.glDeleteProgram(lumaProgram);
             if (quadBuf != 0) {
                 int[] b = {quadBuf};

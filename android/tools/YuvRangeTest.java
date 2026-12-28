@@ -133,6 +133,20 @@ public final class YuvRangeTest {
                     converter.convertRows(ByteBuffer.wrap(spaced), ByteBuffer.wrap(u), ByteBuffer.wrap(v),
                             2 * w, 2, stride, 2, stride, 2, reference, w, h, 1, h);
                     if (!Arrays.equals(fast, reference)) throw new AssertionError("SDR conversion mismatch");
+                    // Mirror the column-major matrix and rounding used by video_yuv.glsl.
+                    float[] matrix = converter.sdrMatrix();
+                    for (int i = w; i < fast.length; i++) {
+                        int ci = (i / w / 2) * stride + (i % w / 2) * 2;
+                        int y = (luma[i] & 255) - converter.sdrOffset();
+                        int cb = (u[ci] & 255) - 128, cr = (v[ci] & 255) - 128;
+                        int pixel = 0xff000000;
+                        for (int k = 0; k < 3; k++) {
+                            float value = matrix[k] * y + matrix[k + 3] * cb + matrix[k + 6] * cr;
+                            int channel = (int)Math.floor((value + 512f) / 1024f);
+                            pixel |= Math.max(0, Math.min(255, channel)) << (16 - 8 * k);
+                        }
+                        if (pixel != reference[i]) throw new AssertionError("GPU matrix mismatch");
+                    }
                 }
             }
         }

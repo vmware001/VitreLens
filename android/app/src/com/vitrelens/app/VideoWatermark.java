@@ -25,10 +25,8 @@ import java.util.List;
 /**
  * 给动态照片里的视频段打水印：解码 → 逐帧合成 → 重编码 → 重新封装 MP4。
  *
- * 流程刻意做得「笨」但可靠：
- *   解码走 MediaCodec(ByteBuffer) → getOutputImage() 拿 YUV → 自己转 ARGB，
- *   合成复用 Composer（和照片导出同一套代码，所以水印位置/质感完全一致），
- *   编码走 MediaCodec(COLOR_FormatSurface) + EGL 上传位图。
+ * SDR 优先走外部纹理或 GPU 三平面转色，玻璃和文字直接合成至编码器 Surface。
+ * 不支持的色彩格式、降采样和 GPU 输入异常沿用 CPU 转色流水线。
  *
  * 音轨原样搬运（AAC 样本直接复用），不重新编码。
  */
@@ -125,8 +123,8 @@ class VideoWatermark {
         try {
             return transcodeInternal(ctx, in, out, composer, st, cb, maxDimension,
                     codecMode, allowDownscale, motionPhotoLayout, true);
-        } catch (SurfacePathException surfaceError) {
-            Log.w(TAG, "Surface 解码实验失败，重新使用 YUV 路径转码", surfaceError);
+        } catch (GpuInputException surfaceError) {
+            Log.w(TAG, "GPU 输入失败，重新使用 CPU 转色", surfaceError);
             return transcodeInternal(ctx, in, out, composer, st, cb, maxDimension,
                     codecMode, allowDownscale, motionPhotoLayout, false);
         }
@@ -138,14 +136,14 @@ class VideoWatermark {
         }
     }
 
-    private static final class SurfacePathException extends Exception {
-        SurfacePathException(Throwable cause) { super(cause); }
+    private static final class GpuInputException extends Exception {
+        GpuInputException(Throwable cause) { super(cause); }
     }
 
     private static long transcodeInternal(Context ctx, File in, File out, Composer composer,
                            WatermarkPainter.Style st, Progress cb, int maxDimension,
                            int codecMode, boolean allowDownscale,
-                           boolean motionPhotoLayout, boolean surfaceAllowed) throws Exception {
+                           boolean motionPhotoLayout, boolean gpuInputAllowed) throws Exception {
         MediaExtractor ex = new MediaExtractor();
         ex.setDataSource(in.getAbsolutePath());
 
@@ -375,28 +373,44 @@ class VideoWatermark {
         // 先尝试 GPU 直通合成：玻璃+文字直接画到编码器输入 Surface，省掉 CPU 侧
         // 「裁条带 → GL → glReadPixels 回读 → Canvas 画回位图 → 再整帧上传」的往返。
         // 初始化失败就回退到原有 CPU 路径；运行中异常也会回退（见合成循环）。
+        android.content.SharedPreferences prefs = ctx.getSharedPreferences("vl_video", Context.MODE_PRIVATE);
+        int standard = getInt(vf, MediaFormat.KEY_COLOR_STANDARD, 0);
+        boolean sdr = gpuInputAllowed && codecMode == 0 && !hdrSource
+                && standard != MediaFormat.COLOR_STANDARD_BT2020;
+        // Some external samplers silently use limited BT.601 even for tagged BT.709.
+        boolean surfaceDecode = sdr && prefs.getBoolean("surface_decode", true)
+                && (standard == MediaFormat.COLOR_STANDARD_BT601_PAL || standard == MediaFormat.COLOR_STANDARD_BT601_NTSC)
+                && getInt(vf, MediaFormat.KEY_COLOR_RANGE, 0) == MediaFormat.COLOR_RANGE_LIMITED
+                && "video/avc".equalsIgnoreCase(vMime);
         GpuVideoCompositor gpu = null;
         try {
-            gpu = new GpuVideoCompositor(ctx, encSurface, outW, outH);
+            gpu = new GpuVideoCompositor(ctx, encSurface, outW, outH, surfaceDecode);
             Log.i(TAG, "GPU 合成器启用：" + gpu.backendLabel());
         } catch (Throwable t) {
-            Log.w(TAG, "GPU 合成器不可用，回退 CPU 合成：" + t);
-            gpu = null;
+            if (surfaceDecode) {
+                surfaceDecode = false;
+                try {
+                    gpu = new GpuVideoCompositor(ctx, encSurface, outW, outH, false);
+                    Log.w(TAG, "外部纹理不可用，尝试普通纹理：" + t);
+                } catch (Exception fallback) {
+                    Log.w(TAG, "GPU 合成器不可用，回退 CPU 合成：" + fallback);
+                }
+            } else Log.w(TAG, "GPU 合成器不可用，回退 CPU 合成：" + t);
         }
 
-        // ── 4. 实验开关允许 SDR AVC 输出到 SurfaceTexture，其余输入走 YUV。
+        // Retain the filtered CPU scaler when the encoder requires a smaller frame.
+        boolean nativeSize = srcW == (swapped ? outH : outW) && srcH == (swapped ? outW : outH);
+        boolean planeDecode = sdr && nativeSize && !surfaceDecode && gpu != null
+                && prefs.getBoolean("gpu_yuv", true);
+        boolean gpuInput = surfaceDecode || planeDecode;
         // YUV 路径的兼容处理：
         //  1. 不能用 ImageReader(RGBA_8888) 当输出面 —— 硬解码器输出端口只认 YUV，
         //     让它写 RGBA 会 setPortMode(DynamicANWBuffer) 失败，configure 直接报错；
         //  2. 不强行指定 KEY_COLOR_FORMAT，让解码器自己挑它支持的 YUV 格式。
         //  3. 逐个解码器试：有的机器上首个（通常是硬解）会 configure 失败，要能回退到软解。
-        boolean surfaceDecode = surfaceAllowed
-                && ctx.getSharedPreferences("vl_video", Context.MODE_PRIVATE).getBoolean("surface_decode", false)
-                && gpu != null && codecMode == 0
-                && !hdrSource && getInt(vf, MediaFormat.KEY_COLOR_STANDARD, 0) != MediaFormat.COLOR_STANDARD_BT2020
-                && "video/avc".equalsIgnoreCase(vMime);
         MediaCodec dec = null;
         try {
+            if (planeDecode) gpu.preparePlanes(ctx, yuv, rotation);
             Surface decoderSurface = surfaceDecode ? gpu.createDecoderSurface(srcW, srcH) : null;
             int sourceRotation = getInt(vf, "rotation-degrees", 0);
             try {
@@ -414,7 +428,7 @@ class VideoWatermark {
             try { enc.release(); } catch (Exception ignored) { }
             encSurface.release();
             ex.release();
-            if (surfaceDecode) throw new SurfacePathException(t);
+            if (gpuInput) throw new GpuInputException(t);
             // Resizing the encoder cannot change the source format passed to the decoder.
             if (dec == null) throw new DecoderUnavailable(vMime, t);
             throw new RuntimeException("解码器初始化失败", t);
@@ -425,10 +439,10 @@ class VideoWatermark {
         int convertW = resizeFrame ? (swapped ? outH : outW) : srcW;
         int convertH = resizeFrame ? (swapped ? outW : outH) : srcH;
         SurfaceBlitter blitter = gpu == null ? new SurfaceBlitter(encSurface, outW, outH) : null;
-        lastBackendNote = (softwareCodec(dec.getName()) ? "CPU 解码" : "GPU 解码")
-                + (surfaceDecode ? " → SurfaceTexture" : " → YUV")
+        lastBackendNote = (softwareCodec(dec.getName()) ? "CPU 解码" : "硬件解码")
+                + (surfaceDecode ? " → SurfaceTexture" : planeDecode ? " → GPU 转色" : " → CPU 转色")
                 + " · " + (gpu != null ? gpu.backendLabel() : composer.backendLabel())
-                + " · " + (softwareCodec(enc.getName()) ? "CPU 编码" : "GPU 编码");
+                + " · " + (softwareCodec(enc.getName()) ? "CPU 编码" : "硬件编码");
         Log.i(TAG, "运行后端：" + lastBackendNote + "｜解码器=" + dec.getName()
                 + "，GL=" + composer.backendDetail() + "，编码器=" + enc.getName());
         if (cb != null) cb.onProgress(0, totalFrames, lastBackendNote);
@@ -449,8 +463,8 @@ class VideoWatermark {
                 vst.gapPct, vst.widthPct, st.gapPct, st.widthPct));
 
         try {
-            FrameStats fs = surfaceDecode
-                    ? processSurface(dec, ex, composer, gpu, enc, video, spool, encFmt,
+            FrameStats fs = gpuInput
+                    ? processGpuInput(surfaceDecode, dec, ex, composer, gpu, enc, video, spool, encFmt,
                             outW, outH, rotation, vst, totalFrames, videoEditUs, fps, cb)
                     : processParallel(dec, ex, yuv, composer, blitter, gpu, encSurface,
                     enc, video, spool, encFmt,
@@ -496,7 +510,7 @@ class VideoWatermark {
         } catch (Throwable t) {
             Log.e(TAG, "解码循环中断：已合成 " + done + " 帧", t);
             spool.close();
-            if (surfaceDecode) throw new SurfacePathException(t);
+            if (gpuInput) throw new GpuInputException(t);
             throw t;
         } finally {
             try { dec.stop(); } catch (Exception ignored) { }
@@ -616,11 +630,11 @@ class VideoWatermark {
         }
         lastColorNote = colorNote;
         lastTimingNote = String.format(java.util.Locale.US,
-                "总耗时 %.1fs｜YUV %.1fs｜%s %.1fs｜%s %.1fs",
+                "总耗时 %.3fs｜CPU 转色 %.3fs｜%s %.3fs｜独立编码上传 %.3fs",
                 (System.nanoTime() - transcodeStartNs) / 1e9,
                 yuvNs / 1e9,
                 gpu != null ? "GPU合成" : "玻璃", composeNs / 1e9,
-                gpu != null ? "GPU上传" : "编码上传", blitNs / 1e9);
+                blitNs / 1e9);
         Log.i(TAG, "转码性能：" + lastTimingNote);
         Log.i(TAG, "MP4 封装完成：" + out.length() + " 字节，" + lastColorNote);
         spool.close();
@@ -655,8 +669,8 @@ class VideoWatermark {
         MediaFormat encFmt;
     }
 
-    /** 每次只释放一帧到 Surface，消费完成后再释放下一帧，防止离线导出丢帧。 */
-    private static FrameStats processSurface(MediaCodec dec, MediaExtractor ex,
+    /** 串行消费解码输出。Surface 每次只释放一帧，平面上传在 Image 释放前完成。 */
+    private static FrameStats processGpuInput(boolean surfaceDecode, MediaCodec dec, MediaExtractor ex,
             Composer composer, GpuVideoCompositor gpu, MediaCodec enc, List<Sample> video,
             SampleSpool spool, MediaFormat initialFmt, int outW, int outH, int rotation,
             WatermarkPainter.Style vst, int totalFrames, long videoEditUs, int fps,
@@ -697,7 +711,7 @@ class VideoWatermark {
             int outputIndex = dec.dequeueOutputBuffer(info, 10000);
             if (outputIndex < 0) {
                 if (System.nanoTime() - lastActivity > 30_000_000_000L) {
-                    throw new RuntimeException("Surface 解码器长时间没有输出");
+                    throw new RuntimeException("GPU 输入解码器长时间没有输出");
                 }
                 continue;
             }
@@ -707,11 +721,21 @@ class VideoWatermark {
                     && info.presentationTimeUs >= videoEditUs
                     && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0;
             long pts = info.presentationTimeUs;
-            dec.releaseOutputBuffer(outputIndex, render);
-            if (!render) continue;
-
+            if (!render) {
+                dec.releaseOutputBuffer(outputIndex, false);
+                continue;
+            }
             long start = System.nanoTime();
-            gpu.awaitSurfaceFrame(rotation);
+            if (surfaceDecode) {
+                dec.releaseOutputBuffer(outputIndex, true);
+                gpu.awaitSurfaceFrame(rotation);
+            } else {
+                try (Image image = dec.getOutputImage(outputIndex)) {
+                    gpu.uploadPlanes(image);
+                } finally {
+                    dec.releaseOutputBuffer(outputIndex, false);
+                }
+            }
             WatermarkPainter.Layout layout = composer.prepareVideoLayout(null, outW, outH, vst);
             if (vst.autoText) Composer.applyVideoLum(layout, vst, gpu.measureSurfaceLum(layout));
             Bitmap overlay = composer.ensureVideoOverlay(layout, vst, outW, outH);
@@ -722,11 +746,11 @@ class VideoWatermark {
             lastPts = pts;
             if (stats.done % 8 == 0) lastLiveNote = gpu.liveLine();
             if (cb != null && (stats.done % 3 == 0 || stats.done == totalFrames)) {
-                cb.onProgress(stats.done, totalFrames, lastBackendNote + " · Surface 流水线");
+                cb.onProgress(stats.done, totalFrames, lastBackendNote + " · GPU 流水线");
             }
             stats.encFmt = drain(enc, video, stats.encFmt, spool);
         }
-        if (stats.done == 0) throw new RuntimeException("Surface 解码器没有输出画面");
+        if (stats.done == 0) throw new RuntimeException("GPU 输入解码器没有输出画面");
         return stats;
     }
 

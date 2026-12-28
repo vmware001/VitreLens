@@ -1,3 +1,6 @@
+#ifdef EXTERNAL_PHOTO
+#extension GL_OES_EGL_image_external : require
+#endif
 precision highp float;
 
 // 液态玻璃 —— 移植 three.js MeshPhysicalMaterial 的 transmission / dispersion。
@@ -29,7 +32,16 @@ precision highp float;
 // 粗糙度按 ior 修正后选模糊层级；色散用 ±disp*0.5 的绝对折射率偏移。
 // 几何用解析高度场代替网格（水印是规则圆角矩形，不需要三角面）。
 
-uniform sampler2D u_photo;   // 清晰背景（≈ mip0）
+#ifdef EXTERNAL_PHOTO
+uniform samplerExternalOES u_photo;
+uniform mat4 u_texMatrix;
+vec3 samplePhoto(vec2 uv) {
+    return texture2D(u_photo, (u_texMatrix * vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0)).xy).rgb;
+}
+#else
+uniform sampler2D u_photo;
+vec3 samplePhoto(vec2 uv) { return texture2D(u_photo, uv).rgb; }
+#endif
 uniform sampler2D u_blur;    // 中等模糊（≈ mip1）
 uniform sampler2D u_blur2;   // 强模糊（≈ mip2）
 uniform vec2  u_res;
@@ -103,9 +115,9 @@ vec3 transmissionRay(vec3 N, float ior) {
 vec3 sampleTransmission(vec2 uv, vec2 offPx, float roughEff) {
     vec2 base = uv + offPx / u_res;
     float lod = clamp(roughEff, 0.0, 1.0) * 2.0;
-    if (lod <= 0.001) return texture2D(u_photo, base).rgb;
+    if (lod <= 0.001) return samplePhoto(base);
     vec3 s1 = texture2D(u_blur, base).rgb;
-    if (lod <= 1.0) return mix(texture2D(u_photo, base).rgb, s1, lod);
+    if (lod <= 1.0) return mix(samplePhoto(base), s1, lod);
     return mix(s1, texture2D(u_blur2, base).rgb, lod - 1.0);
 }
 
@@ -116,7 +128,7 @@ void main() {
     vec2 p = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
 #endif
     vec2 uv = p / u_res;
-    vec3 photo = texture2D(u_photo, uv).rgb;
+    vec3 photo = samplePhoto(uv);
 
     vec2 half_ = u_panel.zw * 0.5;
     vec2 c = u_panel.xy + half_;

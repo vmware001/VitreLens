@@ -227,10 +227,10 @@ class ControlPanel {
                 + "关闭时硬件失败后会尝试 1920 / 1280 / 864，避免额外等待 CPU 尝试。");
         final android.content.SharedPreferences videoPrefs =
                 act.getSharedPreferences("vl_video", android.content.Context.MODE_PRIVATE);
-        chips(c4, new String[]{"SurfaceTexture 解码（实验）"},
-                () -> new boolean[]{videoPrefs.getBoolean("surface_decode", false)},
-                (i, on) -> videoPrefs.edit().putBoolean("surface_decode", on).apply());
-        hint(c4, "适用于 SDR H.264，导出诊断中显示实际路径。可在同一视频上比较耗时，失败后自动重试 YUV 流程。");
+        chips(c4, new String[]{"GPU 转色", "纹理直通"},
+                () -> new boolean[]{videoPrefs.getBoolean("gpu_yuv", true), videoPrefs.getBoolean("surface_decode", true)},
+                (i, on) -> videoPrefs.edit().putBoolean(i == 0 ? "gpu_yuv" : "surface_decode", on).apply());
+        hint(c4, "SDR 视频可用 GPU 转色。BT.601 有限范围 H.264 优先纹理直通。失败时自动改用 CPU 转色，导出诊断可查看实际路径。");
         slider(c4, "视频水印高度", -4, 14, 0.2f,
                 () -> st.videoGapShift, v -> st.videoGapShift = v,
                 p -> String.format(Locale.US, "%+.1f%%", p));

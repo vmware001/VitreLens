@@ -427,7 +427,8 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 + "|" + s.edgePct + "|" + s.segments + "|" + s.textHue + "|" + s.textSat
                 + "|" + s.textVal + "|" + s.frostTone + "|" + s.tintOn
                 + "|" + (panel != null && panel.keepOriginalVideo)
-                + "|" + getSharedPreferences("vl_video", MODE_PRIVATE).getBoolean("surface_decode", false);
+                + "|" + getSharedPreferences("vl_video", MODE_PRIVATE).getBoolean("gpu_yuv", true)
+                + "|" + getSharedPreferences("vl_video", MODE_PRIVATE).getBoolean("surface_decode", true);
     }
 
     /** 换图 / 退出应用时把缓存删掉 */

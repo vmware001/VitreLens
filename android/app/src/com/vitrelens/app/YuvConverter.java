@@ -75,6 +75,14 @@ final class YuvConverter {
     /** 源是不是 HDR（HLG / PQ），导出提示要用 */
     final boolean hdrSource;
 
+    /** Column-major GLSL matrix using the same fixed-point coefficients as packSdr. */
+    float[] sdrMatrix() {
+        if (hdrSource || gamut2020to709) throw new IllegalStateException("SDR only");
+        return new float[]{yScale, yScale, yScale, 0, -gCb, bCb, rCr, -gCr, 0};
+    }
+
+    int sdrOffset() { return yOffset; }
+
     YuvConverter(int colorStandard, int colorTransfer, int colorRange) {
         this(colorStandard, colorTransfer, colorRange, false);
     }
