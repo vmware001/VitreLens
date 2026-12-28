@@ -48,6 +48,8 @@ class GlassRenderer {
     private FloatBuffer quad;
 
     private Bitmap blurBitmap, blurBitmap2;
+    private int uploadedLevels = -1;
+    private boolean highQuality;
     private ByteBuffer readBack;
     /** 高斯路径的像素缓冲，按尺寸复用 */
     private int[] blurPixels;
@@ -225,22 +227,6 @@ class GlassRenderer {
         }
     }
 
-    /** 两级模糊近似 three.js 的 mip 采样（roughness 决定取哪一级） */
-    private void makeBlur(Bitmap crop, boolean hq) {
-        if (hq) {
-            // 导出：真正的可分离高斯。半径按画幅宽度取比例，
-            // 这样 4000px 的导出件和 1400px 的预览观感一致 ——
-            // 原来是固定的 22/72 像素，分辨率越高相对越清晰，预览与导出根本对不上。
-            float w = crop.getWidth();
-            blurBitmap = gaussianInto(crop, w / 63f, blurBitmap);
-            blurBitmap2 = gaussianInto(crop, w / 19f, blurBitmap2);
-        } else {
-            // 预览：极小图 + 双线性放大，够快，肉眼与高斯版本几乎一致
-            blurBitmap = scaleInto(crop, 22, blurBitmap);
-            blurBitmap2 = scaleInto(crop, 72, blurBitmap2);
-        }
-    }
-
     private Bitmap scaleInto(Bitmap src, int div, Bitmap dst) {
         int w = Math.max(4, src.getWidth() / div);
         int h = Math.max(4, src.getHeight() / div);
@@ -251,6 +237,7 @@ class GlassRenderer {
         // 预览/视频每帧都会走这里，Canvas/Paint/Rect 复用，别每帧 new 一遍
         if (scaleCanvas == null) scaleCanvas = new Canvas();
         scaleCanvas.setBitmap(dst);
+        if (src.hasAlpha()) dst.eraseColor(0);
         scaleRect.set(0, 0, w, h);
         scaleCanvas.drawBitmap(src, null, scaleRect, scalePaint);
         return dst;
@@ -311,7 +298,7 @@ class GlassRenderer {
      * @param p      面板参数（条带坐标系）
      */
     Bitmap renderShared(Bitmap crop, int cropX, int cropY, int fullW, int fullH,
-                        WatermarkPainter.Panel p, WatermarkPainter.Style st, boolean hq) {
+                        WatermarkPainter.Panel p, WatermarkPainter.Style st, boolean hq, boolean reuse) {
         int w = crop.getWidth();
         int h = crop.getHeight();
         if (!bind()) throw new RuntimeException("EGL makeCurrent 失败");
@@ -334,18 +321,31 @@ class GlassRenderer {
                 GLES20.GL_TEXTURE_2D, texOut, 0);
         GLES20.glViewport(0, 0, w, h);
 
-        upload(0, texPhoto, crop);
-        makeBlur(crop, hq);
-        upload(1, texBlur, blurBitmap);
-        upload(2, texBlur2, blurBitmap2);
+        int levels = Blur.levels(st.roughPct, st.ior);
+        if (!reuse || uploadedLevels < 0 || highQuality != hq) {
+            uploadedLevels = -1;
+            upload(0, texPhoto, crop);
+            highQuality = hq;
+            uploadedLevels = 0;
+        }
+        if (levels >= 1 && uploadedLevels < 1) {
+            blurBitmap = hq ? gaussianInto(crop, w / 63f, blurBitmap) : scaleInto(crop, 22, blurBitmap);
+            upload(1, texBlur, blurBitmap);
+            uploadedLevels = 1;
+        }
+        if (levels == 2 && uploadedLevels < 2) {
+            blurBitmap2 = hq ? gaussianInto(crop, w / 19f, blurBitmap2) : scaleInto(crop, 72, blurBitmap2);
+            upload(2, texBlur2, blurBitmap2);
+            uploadedLevels = 2;
+        }
 
         GLES20.glUseProgram(program);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texBlur);
-        GLES20.glUniform1i(uBlur, 1);
+        GLES20.glUniform1i(uBlur, levels >= 1 ? 1 : 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texBlur2);
-        GLES20.glUniform1i(uBlur2, 2);
+        GLES20.glUniform1i(uBlur2, levels == 2 ? 2 : 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texPhoto);
         GLES20.glUniform1i(uPhoto, 0);
@@ -431,6 +431,7 @@ class GlassRenderer {
      * 必须在渲染线程上调用（EGL 上下文与线程绑定）。
      */
     synchronized void release() {
+        uploadedLevels = -1;
         if (display == EGL14.EGL_NO_DISPLAY) return;
         try {
             EGL14.eglMakeCurrent(display, surface, surface, context);

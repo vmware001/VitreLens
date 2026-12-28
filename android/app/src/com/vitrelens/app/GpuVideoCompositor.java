@@ -498,8 +498,9 @@ final class GpuVideoCompositor {
                                   Bitmap overlay, int overlayX, int overlayY, long ptsUs) {
         if (!EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) throw new RuntimeException("eglMakeCurrent 失败");
         long t0 = System.nanoTime();
-        renderBlur(fbo1, texBlur1, Math.max(8, outW / 22), Math.max(8, outH / 22), 1);
-        renderBlur(fbo2, texBlur2, Math.max(6, outW / 72), Math.max(6, outH / 72), 2);
+        int levels = Blur.levels(style.roughPct, style.ior);
+        if (levels >= 1) renderBlur(fbo1, texBlur1, Math.max(8, outW / 22), Math.max(8, outH / 22), 1);
+        if (levels == 2) renderBlur(fbo2, texBlur2, Math.max(6, outW / 72), Math.max(6, outH / 72), 2);
         long t1 = System.nanoTime();
 
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
@@ -510,10 +511,10 @@ final class GpuVideoCompositor {
         GLES20.glUniform1i(uPhoto, 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texBlur1);
-        GLES20.glUniform1i(uBlur, 1);
+        GLES20.glUniform1i(uBlur, levels >= 1 ? 1 : 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texBlur2);
-        GLES20.glUniform1i(uBlur2, 2);
+        GLES20.glUniform1i(uBlur2, levels == 2 ? 2 : 0);
         bindQuadAndSetupCommon(panel, style);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6);
         long t2 = System.nanoTime();

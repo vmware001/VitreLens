@@ -57,6 +57,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
     private GlassCardDrawable[] panels;
     private GlassPill.Group buttons;
     private int[] backdropPx;
+    private final Blur.Backdrop backdropBlur = new Blur.Backdrop();
     private final Paint backdropPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
     private volatile int albumId, loadId;
@@ -1289,7 +1290,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 if (seq != videoPreviewSeq) return;
                 Bitmap work = videoRawFrame.copy(Bitmap.Config.ARGB_8888, true);
                 if (work == null) throw new RuntimeException("无法创建预览帧");
-                composer.composeOn(work, work.getWidth(), work.getHeight(), st);
+                composer.composePreview(work, videoRawFrame, st, 0, 0, 0);
                 if (seq != videoPreviewSeq) {
                     work.recycle();
                     return;
@@ -1416,7 +1417,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
         canvas.drawBitmap(src, null, new Rect(0, 0, vw, vh), backdropPaint);
         if (backdropPx == null || backdropPx.length < vw * vh) backdropPx = new int[vw * vh];
         out.getPixels(backdropPx, 0, vw, 0, 0, vw, vh);
-        Blur.boxBlur(backdropPx, vw, vh, Math.max(2, Math.min(vw, vh) / 32));
+        backdropBlur.apply(backdropPx, vw, vh, Math.max(2, Math.min(vw, vh) / 32));
         // Preserve the pre-blur thumbnail for the curved rim. No second decode or resize.
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             Bitmap frost = Bitmap.createBitmap(backdropPx, vw, vh, Bitmap.Config.ARGB_8888);
@@ -1713,7 +1714,7 @@ public class MainActivity extends Activity implements SeekBar.OnSeekBarChangeLis
                 if (seq == previewSeq) {
                     Bitmap work = base.copy(Bitmap.Config.ARGB_8888, true);
                     if (work != null) {
-                        out = composer.composeOn(work, work.getWidth(), work.getHeight(), st, jx, jy, jp);
+                        out = composer.composePreview(work, base, st, jx, jy, jp);
                     }
                 }
             } catch (Throwable error) {

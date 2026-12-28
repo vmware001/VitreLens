@@ -3,6 +3,7 @@ package com.vitrelens.app;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Rect;
+import java.lang.ref.WeakReference;
 
 /**
  * 把水印合成到一张位图上。照片保留原路径；视频显式使用快速模糊，
@@ -24,6 +25,15 @@ class Composer {
     /** 复用条带裁剪缓冲：视频每帧都会裁一条带，别每帧 allocate 十几 MB */
     private Bitmap cropBuf;
     private Canvas cropCanvas;
+    // Only previews have a stable pre-composition source. Decoder frames can
+    // reuse a Bitmap, so identity alone is insufficient.
+    private WeakReference<Bitmap> lastSource;
+    private int lastGeneration, lastX, lastY;
+
+    Bitmap composePreview(Bitmap work, Bitmap source, WatermarkPainter.Style st,
+                          float jsx, float jsy, float jp) {
+        return composeInternal(work, work.getWidth(), work.getHeight(), st, jsx, jsy, jp, false, source);
+    }
 
     Composer(GlassRenderer glass) {
         this.glass = glass;
@@ -43,26 +53,16 @@ class Composer {
 
     /** base 必须可变；结果为 base 本身 */
     Bitmap composeOn(Bitmap base, int W, int H, WatermarkPainter.Style st) {
-        return composeOn(base, W, H, st, 0f, 0f, 0f);
-    }
-
-    /** jsx/jsy 是拖动形变（-1~1），只有预览会传非 0 */
-    Bitmap composeOn(Bitmap base, int W, int H, WatermarkPainter.Style st, float jsx, float jsy) {
-        return composeOn(base, W, H, st, jsx, jsy, 0f);
-    }
-
-    Bitmap composeOn(Bitmap base, int W, int H, WatermarkPainter.Style st,
-                     float jsx, float jsy, float jp) {
-        return composeInternal(base, W, H, st, jsx, jsy, jp, false);
+        return composeInternal(base, W, H, st, 0f, 0f, 0f, false, null);
     }
 
     /** 视频禁止按宽度误入逐帧 CPU 高斯，并复用静态布局/文字层。 */
     Bitmap composeVideoOn(Bitmap base, int W, int H, WatermarkPainter.Style st) {
-        return composeInternal(base, W, H, st, 0f, 0f, 0f, true);
+        return composeInternal(base, W, H, st, 0f, 0f, 0f, true, null);
     }
 
     private Bitmap composeInternal(Bitmap base, int W, int H, WatermarkPainter.Style st,
-                                   float jsx, float jsy, float jp, boolean videoFrame) {
+                                   float jsx, float jsy, float jp, boolean videoFrame, Bitmap source) {
         Canvas c = new Canvas(base);
         WatermarkPainter.Layout L;
         if (videoFrame && videoStyle == st && videoW == W && videoH == H && videoLayout != null) {
@@ -114,8 +114,14 @@ class Composer {
 
                 Bitmap crop = ensureCropBuf(cw, ch);
                 if (crop == null) continue;
-                cropCanvas.drawBitmap(base, new Rect(cx, cy, cx + cw, cy + ch),
-                        new Rect(0, 0, cw, ch), null);
+                boolean reuse = source != null && lastSource != null && lastSource.get() == source
+                        && source.getGenerationId() == lastGeneration && lastX == cx && lastY == cy;
+                if (!reuse) {
+                    lastSource = null;
+                    if (base.hasAlpha()) crop.eraseColor(0);
+                    cropCanvas.drawBitmap(base, new Rect(cx, cy, cx + cw, cy + ch),
+                            new Rect(0, 0, cw, ch), null);
+                }
                 Bitmap g;
                 WatermarkPainter.Panel p = new WatermarkPainter.Panel();
                 p.x = panel.x - cx;
@@ -128,7 +134,13 @@ class Composer {
                 // 照片仍按原规则使用高斯；视频始终使用 GPU 友好的快路径。
                 boolean hq = !videoFrame && W >= 1600;
                 // renderShared 返回内部复用位图：画完即可，不能 recycle
-                g = glass.renderShared(crop, cx, cy, W, H, p, st, hq);
+                g = glass.renderShared(crop, cx, cy, W, H, p, st, hq, reuse);
+                if (!reuse && source != null) {
+                    lastSource = new WeakReference<>(source);
+                    lastGeneration = source.getGenerationId();
+                    lastX = cx;
+                    lastY = cy;
+                }
                 int srcX = innerX - cx;
                 int srcY = sy - cy;
                 c.drawBitmap(g,
@@ -211,6 +223,7 @@ class Composer {
     private Bitmap ensureCropBuf(int w, int h) {
         if (cropBuf == null || cropBuf.isRecycled()
                 || cropBuf.getWidth() != w || cropBuf.getHeight() != h) {
+            lastSource = null;
             if (cropBuf != null) cropBuf.recycle();
             try {
                 cropBuf = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);

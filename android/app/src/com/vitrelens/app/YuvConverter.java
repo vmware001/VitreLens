@@ -33,6 +33,23 @@ final class YuvConverter {
                         return t;
                     });
 
+    // Pool threads live across frames. Keep only their scanline storage, never
+    // codec buffers, Images, or per-frame output arrays.
+    private static final ThreadLocal<byte[][]> LINES = new ThreadLocal<>();
+
+    private static byte[][] lines(int yLen, int cLen, boolean paired) {
+        byte[][] data = LINES.get();
+        if (data == null) {
+            data = new byte[6][];
+            LINES.set(data);
+        }
+        for (int i = 0; i < (paired ? 6 : 3); i++) {
+            int length = i % 3 == 0 ? yLen : cLen;
+            if (data[i] == null || data[i].length < length) data[i] = new byte[length];
+        }
+        return data;
+    }
+
     // MediaFormat.COLOR_STANDARD_* 的取值
     private static final int STD_BT709 = 1;
     private static final int STD_BT601_PAL = 2;
@@ -271,9 +288,8 @@ final class YuvConverter {
         int cw = (W + 1) / 2;
         int yLen = W * yPix;
         int cLen = cw * Math.max(uPix, vPix);
-        byte[] yLine = new byte[yLen];
-        byte[] uLine = new byte[cLen];
-        byte[] vLine = new byte[cLen];
+        byte[][] data = lines(yLen, cLen, false);
+        byte[] yLine = data[0], uLine = data[1], vLine = data[2];
         final byte[] lut = this.lut;
 
         for (int y = fromY; y < toY; y++) {
@@ -285,7 +301,21 @@ final class YuvConverter {
                 readRow(vB, vRow, y >> 1, vLine, cLen);
             }
             int base = y * W;
-            for (int x = 0; x < W; x++) {
+            // YUV420 shares one chroma pair across adjacent pixels. Keep the
+            // scalar path for HDR, wide gamut, unusual luma strides and odd tails.
+            int x = 0;
+            if (lut == null && !gamut2020to709 && yPix == 1) {
+                for (; x + 1 < W; x += 2) {
+                    int d = (uLine[(x >> 1) * uPix] & 255) - 128;
+                    int e = (vLine[(x >> 1) * vPix] & 255) - 128;
+                    int red = rCr * e, green = -gCb * d - gCr * e, blue = bCb * d;
+                    int c0 = yScale * ((yLine[x] & 255) - yOffset) + 512;
+                    int c1 = yScale * ((yLine[x + 1] & 255) - yOffset) + 512;
+                    scratch[base + x] = packSdr(c0, red, green, blue);
+                    scratch[base + x + 1] = packSdr(c1, red, green, blue);
+                }
+            }
+            for (; x < W; x++) {
                 int Y = yLine[x * yPix] & 0xFF;
                 int ci = (x >> 1) * uPix;
                 int U = uLine[ci] & 0xFF;
@@ -308,6 +338,13 @@ final class YuvConverter {
                 scratch[base + x] = 0xFF000000 | packed;
             }
         }
+    }
+
+    private static int packSdr(int luma, int red, int green, int blue) {
+        int r = Math.max(0, Math.min(255, (luma + red) >> 10));
+        int g = Math.max(0, Math.min(255, (luma + green) >> 10));
+        int b = Math.max(0, Math.min(255, (luma + blue) >> 10));
+        return 0xff000000 | r << 16 | g << 8 | b;
     }
 
     static void mapColumns(int left, int srcW, int dstW, int[] x0, int[] x1, int[] fx) {
@@ -340,9 +377,10 @@ final class YuvConverter {
                                    int fromY, int toY, int[] x0, int[] x1, int[] fx, int top) {
         int cw = (srcW + 1) / 2;
         int yLen = srcW * yPix, cLen = cw * Math.max(uPix, vPix);
-        byte[] y0 = new byte[yLen], y1 = new byte[yLen];
-        byte[] u0 = new byte[cLen], u1 = new byte[cLen];
-        byte[] v0 = new byte[cLen], v1 = new byte[cLen];
+        byte[][] data = lines(yLen, cLen, true);
+        byte[] y0 = data[0], y1 = data[3];
+        byte[] u0 = data[1], u1 = data[4];
+        byte[] v0 = data[2], v1 = data[5];
         final byte[] lut = this.lut;
 
         for (int y = fromY; y < toY; y++) {
@@ -355,17 +393,21 @@ final class YuvConverter {
             readRow(yB, yRow, sy0, y0, yLen);
             readRow(yB, yRow, sy1, y1, yLen);
             readRow(uB, uRow, sy0 >> 1, u0, cLen);
-            readRow(uB, uRow, sy1 >> 1, u1, cLen);
             readRow(vB, vRow, sy0 >> 1, v0, cLen);
-            readRow(vB, vRow, sy1 >> 1, v1, cLen);
+            boolean same = (sy0 >> 1) == (sy1 >> 1);
+            if (!same) {
+                readRow(uB, uRow, sy1 >> 1, u1, cLen);
+                readRow(vB, vRow, sy1 >> 1, v1, cLen);
+            }
+            byte[] ub = same ? u0 : u1, vb = same ? v0 : v1;
 
             int base = y * dstW;
             for (int x = 0; x < dstW; x++) {
                 int xa = x0[x] * yPix, xb = x1[x] * yPix, f = fx[x];
                 int Y = interpolate(y0, y1, xa, xb, f, fy);
                 int ca = x0[x] >> 1, cb = x1[x] >> 1;
-                int U = interpolate(u0, u1, ca * uPix, cb * uPix, f, fy);
-                int V = interpolate(v0, v1, ca * vPix, cb * vPix, f, fy);
+                int U = interpolate(u0, ub, ca * uPix, cb * uPix, f, fy);
+                int V = interpolate(v0, vb, ca * vPix, cb * vPix, f, fy);
 
                 int c = Y - yOffset, d = U - 128, e = V - 128;
                 int r = (yScale * c + rCr * e + 512) >> 10;

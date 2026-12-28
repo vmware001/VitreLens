@@ -43,6 +43,13 @@ public final class YuvRangeTest {
         int rows = partitions(), chroma = identity();
         System.out.println("6-worker errors=" + rows + ", unscaled preview errors=" + chroma);
         if (rows + chroma != 0) throw new AssertionError("YUV pixel mismatch");
+        compareBackdrop();
+        compareSdrPaths();
+        if (Blur.levels(0, 1.5f) != 0 || Blur.levels(100, 1f) != 0
+                || Blur.levels(4, 1.46f) != 1 || Blur.levels(20, 1.46f) != 1
+                || Blur.levels(76, 1.4f) != 2 || Blur.levels(50.01f, 1.5f) != 2)
+            throw new AssertionError("incorrect blur selection");
+        System.out.println("SDR pair conversion, backdrop equivalence and blur selection OK");
         cropAndStride();
         cancellation();
         audioEdit();
@@ -88,6 +95,47 @@ public final class YuvRangeTest {
         int errors = 0;
         for (int i = 0; i < direct.length; i++) if (direct[i] != scaled[i]) errors++;
         return errors;
+    }
+
+    private static void compareBackdrop() {
+        Blur.Backdrop filter = new Blur.Backdrop();
+        java.util.Random rng = new java.util.Random(9);
+        for (int[] dims : new int[][]{{384,216,6}, {21,31,2}, {3,2,3}, {9,13,128}, {216,384,6}}) {
+            int w = dims[0], h = dims[1], r = dims[2];
+            int[] original = new int[w * h];
+            for (int i = 0; i < original.length; i++)
+                original[i] = 0xff000000 | rng.nextInt();
+            int[] result = original.clone();
+            Blur.boxBlur(original, w, h, r);
+            filter.apply(result, w, h, r);
+            if (!Arrays.equals(original, result)) throw new AssertionError("backdrop pixel mismatch");
+        }
+    }
+
+    // Compare the adjacent-pixel path against the scalar path, including the
+    // odd last pixel, nonzero start row, interleaved chroma and reused lines.
+    private static void compareSdrPaths() {
+        java.util.Random rng = new java.util.Random(259);
+        for (int standard : new int[]{MediaFormat.COLOR_STANDARD_BT709, MediaFormat.COLOR_STANDARD_BT601_PAL}) {
+            for (int range : new int[]{MediaFormat.COLOR_RANGE_FULL, MediaFormat.COLOR_RANGE_LIMITED}) {
+                YuvConverter converter = new YuvConverter(standard, MediaFormat.COLOR_TRANSFER_SDR_VIDEO, range);
+                for (int w : new int[]{512, 97, 1, 255}) {
+                    int h = 11, stride = (w + 1) / 2 * 2;
+                    byte[] luma = new byte[w * h], spaced = new byte[2 * w * h];
+                    byte[] u = new byte[stride * 6], v = new byte[stride * 6];
+                    rng.nextBytes(luma);
+                    rng.nextBytes(u);
+                    rng.nextBytes(v);
+                    for (int i = 0; i < luma.length; i++) spaced[2 * i] = luma[i];
+                    int[] fast = new int[w * h], reference = new int[w * h];
+                    converter.convertRows(ByteBuffer.wrap(luma), ByteBuffer.wrap(u), ByteBuffer.wrap(v),
+                            w, 1, stride, 2, stride, 2, fast, w, h, 1, h);
+                    converter.convertRows(ByteBuffer.wrap(spaced), ByteBuffer.wrap(u), ByteBuffer.wrap(v),
+                            2 * w, 2, stride, 2, stride, 2, reference, w, h, 1, h);
+                    if (!Arrays.equals(fast, reference)) throw new AssertionError("SDR conversion mismatch");
+                }
+            }
+        }
     }
 
     private static void cropAndStride() {

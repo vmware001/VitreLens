@@ -64,34 +64,29 @@ class VideoWatermark {
     private static class SampleSpool {
         final File file;
         final java.io.RandomAccessFile raf;
-        /** 读写共用的中转缓冲：原来每个样本都 new 一次 256KB */
-        private final byte[] chunk = new byte[256 * 1024];
+        private final java.nio.channels.FileChannel channel;
 
         SampleSpool(File file) throws Exception {
             this.file = file;
             if (file.exists() && !file.delete()) throw new RuntimeException("清不掉样本缓存");
             raf = new java.io.RandomAccessFile(file, "rw");
+            channel = raf.getChannel();
         }
 
         void write(Sample s, ByteBuffer src) throws Exception {
             s.spool = this;
-            s.offset = raf.getFilePointer();
+            s.offset = channel.position();
             s.size = src.remaining();
             while (src.hasRemaining()) {
-                int n = Math.min(chunk.length, src.remaining());
-                src.get(chunk, 0, n);
-                raf.write(chunk, 0, n);
+                if (channel.write(src) <= 0) throw new java.io.IOException("视频样本写入失败");
             }
         }
 
         void read(Sample s, ByteBuffer dst) throws Exception {
-            raf.seek(s.offset);
-            int left = s.size;
-            while (left > 0) {
-                int n = Math.min(chunk.length, left);
-                raf.readFully(chunk, 0, n);
-                dst.put(chunk, 0, n);
-                left -= n;
+            dst.limit(s.size);
+            while (dst.hasRemaining()) {
+                if (channel.read(dst, s.offset + dst.position()) <= 0)
+                    throw new java.io.EOFException("视频样本不完整");
             }
             dst.flip();
         }
