@@ -1,6 +1,20 @@
 # VitreLens（Android 端）
 
-液态玻璃水印的原生 App，用来解决浏览器做不到的两件事：
+滑动切换编辑面板，轻点预设就能对比水印的清晰度、折射和色散。以下为 v2.57 模拟器实录。
+
+<p align="center">
+  <img src="../docs/preview/home.png" width="32%" alt="Android 首页，导入照片或视频">
+  <img src="../docs/preview/interaction.gif" width="32%" alt="滑动标签并切换磨砂、厚玻璃和常规预设的实录">
+  <img src="../docs/preview/regular.png" width="32%" alt="玻璃设置页，预览日落场景上的常规水印">
+</p>
+
+| 日落原图 · 局部 | 厚玻璃导出 · 相同区域 |
+| :---: | :---: |
+| ![日落与水面反光](../docs/preview/Sunset.jpg) | ![玻璃边缘折射出天空的颜色，水面倒影出现色散](../docs/preview/thick.jpg) |
+
+示例取自项目自带的日落场景，拍摄参数为演示填写。点击图片可查看大图。
+
+## 动态照片与 HDR
 
 1. **动态照片的视频也能带水印**：把尾部的 MP4 解码 → 逐帧合成水印 → 重编码 →
    装回 JPEG 尾部，并同步改写 XMP 容器目录里的视频长度。
