@@ -67,7 +67,7 @@ mkdir -p build/test
 tail -3 build/test.log
 
 "$JAVAC" -encoding UTF-8 -nowarn -cp "$PLATFORM" -d build/test \
-  app/src/com/vitrelens/app/YuvConverter.java tools/YuvRangeTest.java
+  app/src/com/vitrelens/app/YuvConverter.java app/src/com/vitrelens/app/Mp4EditList.java tools/YuvRangeTest.java
 "$JAVA_HOME/bin/java.exe" -cp "build/test;$PLATFORM" com.vitrelens.app.YuvRangeTest
 
 echo "== 0.4/6 清理 res 里的同步软件临时文件 =="

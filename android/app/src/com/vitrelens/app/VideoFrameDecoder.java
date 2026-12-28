@@ -21,7 +21,7 @@ import java.nio.ByteBuffer;
  *   <li>GOP 里每个候选帧都 {@code raw.copy()} 一张全尺寸位图（4K 每张 33MB）。</li>
  * </ol>
  * 现在 extractor/decoder 按文件缓存复用，拖动时只 seek + flush；YUV 直接用
- * {@link YuvConverter#toBitmapScaled} 解到预览尺寸；候选帧用两张复用位图交替承接，
+ * {@link YuvConverter#toBitmap} 解到预览尺寸；候选帧用两张复用位图交替承接，
  * 不再拷贝。4K 下每格从 200~600ms 降到几十毫秒。
  *
  * <p>返回的位图是解码器内部复用的缓冲：调用方可以一直持有到下一次解码，
@@ -281,7 +281,8 @@ class VideoFrameDecoder {
          * best 是当前最优候选，不能覆盖它 —— 用另一只槽承接。
          */
         private Bitmap convertFrame(Image img, Bitmap best, int maxDimension) {
-            int iw = img.getWidth(), ih = img.getHeight();
+            android.graphics.Rect crop = img.getCropRect();
+            int iw = crop.width(), ih = crop.height();
             if (iw <= 0 || ih <= 0) return null;
 
             int upW = swapped ? ih : iw;
@@ -306,7 +307,7 @@ class VideoFrameDecoder {
                 if (scratch == null || scratch.length < convW * convH) {
                     scratch = new int[convW * convH];
                 }
-                if (!yuv.toBitmapScaled(img, target, scratch, iw, ih, convW, convH)) return null;
+                if (!yuv.toBitmap(img, crop, target, scratch, convW, convH)) return null;
 
                 if (rotation != 0) {
                     // convertBuf 已经是「缩放后的源方向」，绕着画布中心旋转到 upright

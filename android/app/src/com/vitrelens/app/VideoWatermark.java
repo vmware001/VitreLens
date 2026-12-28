@@ -204,7 +204,9 @@ class VideoWatermark {
 
         // edit list：媒体时间 0 之前可能还有一段预卷，真正的第 0 帧在 media_time 处。
         // 不跳过的话成片会多出这段内容，相对音频整体超前（实测 OPPO 是 100ms）。
-        long videoEditUs = Mp4EditList.videoStartUs(in);
+        ex.selectTrack(vIdx);
+        long firstPtsUs = ex.getSampleTime();
+        long videoEditUs = Mp4EditList.videoStartUs(in, firstPtsUs);
         lastColorNote = null;
         lastGpuNote = null;
         lastLiveNote = null;
@@ -240,7 +242,6 @@ class VideoWatermark {
         }
 
         // ── 2. 数帧、估算时长（决定编码器帧率与码率）
-        ex.selectTrack(vIdx);
         // 新 extractor 选中轨道后天然位于首样本；部分 DV 文件 seekTo(0) 反而会得到 -1。
         int totalFrames = 0;
         long lastPts = 0;
@@ -248,7 +249,7 @@ class VideoWatermark {
         while (true) {
             long t = ex.getSampleTime();
             if (t < 0) break;
-            lastPts = t;
+            lastPts = Math.max(lastPts, t);
             totalFrames++;
             totalBytes += Math.max(0, ex.getSampleSize());
             if (!ex.advance()) break;
@@ -290,7 +291,8 @@ class VideoWatermark {
             }
             throw new RuntimeException("视频没有可解码的帧");
         }
-        double durSec = Math.max(0.2, lastPts / 1e6);
+        long durationUs = vf.containsKey(MediaFormat.KEY_DURATION) ? vf.getLong(MediaFormat.KEY_DURATION) : 0;
+        double durSec = Math.max(0.2, (durationUs > 0 ? durationUs : lastPts) / 1e6);
         int fps = getInt(vf, MediaFormat.KEY_FRAME_RATE, 0);
         if (fps <= 0 || fps > 120) fps = (int) Math.round(totalFrames / durSec);
         if (fps <= 0) fps = 30;
@@ -457,7 +459,7 @@ class VideoWatermark {
                             outW, outH, rotation, vst, totalFrames, videoEditUs, fps, cb)
                     : processParallel(dec, ex, yuv, composer, blitter, gpu, encSurface,
                     enc, video, spool, encFmt,
-                    srcW, srcH, outW, outH, rotation, swapped, convertW, convertH, resizeFrame,
+                    outW, outH, rotation, swapped, convertW, convertH, resizeFrame,
                     vst, totalFrames, videoEditUs, fps, cb);
             done = fs.done;
             encFmt = fs.encFmt;
@@ -476,7 +478,7 @@ class VideoWatermark {
                 MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
                 int oi = enc.dequeueOutputBuffer(bi, 10000);
                 if (oi >= 0) {
-                    if (bi.size > 0) {
+                    if (bi.size > 0 && (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                         ByteBuffer ob = enc.getOutputBuffer(oi);
                         if (ob == null) { enc.releaseOutputBuffer(oi, false); continue; }
                         ob.position(bi.offset);
@@ -596,6 +598,11 @@ class VideoWatermark {
         } finally {
             mux.stop();
             mux.release();
+        }
+
+        if (aWritten > 0 && aFmt != null && "audio/mp4a-latm".equals(aFmt.getString(MediaFormat.KEY_MIME))
+                && Mp4EditList.restoreAudioEdit(in, out, aWritten)) {
+            Log.i(TAG, "已保留 AAC 首尾裁剪");
         }
 
         String colorNote = !hdrSource
@@ -731,13 +738,14 @@ class VideoWatermark {
     private static FrameStats processParallel(MediaCodec dec, MediaExtractor ex, YuvConverter yuv,
             Composer composer, SurfaceBlitter blitter, GpuVideoCompositor gpu, Surface encSurface,
             MediaCodec enc, List<Sample> video,
-            SampleSpool spool, MediaFormat initialFmt, int srcW, int srcH, int outW, int outH, int rotation,
+            SampleSpool spool, MediaFormat initialFmt, int outW, int outH, int rotation,
             boolean swapped, int convertW, int convertH, boolean resizeFrame,
             WatermarkPainter.Style vst, int totalFrames, long videoEditUs, int fps, Progress cb) throws Exception {
         final java.util.concurrent.ArrayBlockingQueue<FrameSlot> free =
                 new java.util.concurrent.ArrayBlockingQueue<FrameSlot>(2);
+        // Reserve a third position for EOS even if the consumer exits with both slots queued.
         final java.util.concurrent.ArrayBlockingQueue<FrameSlot> ready =
-                new java.util.concurrent.ArrayBlockingQueue<FrameSlot>(2);
+                new java.util.concurrent.ArrayBlockingQueue<FrameSlot>(3);
         long bytesPerSlot = 4L * convertW * convertH + (resizeFrame ? 4L * outW * outH : 0L);
         final boolean dual = bytesPerSlot * 2 <= 384L * 1024 * 1024;
         final FrameSlot slotA = new FrameSlot(convertW, convertH, outW, outH, resizeFrame);
@@ -765,6 +773,7 @@ class VideoWatermark {
                 long syntheticPts = 0;
                 final long frameUs = Math.max(1, Math.round(1000000.0 / Math.max(1, fps)));
                 while (!outputDone) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                     if (++guard > totalFrames * 4 + 2000) {
                         throw new RuntimeException("解码卡住了");
                     }
@@ -798,45 +807,25 @@ class VideoWatermark {
                     boolean eos = (bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     long pts = bi.presentationTimeUs;
                     boolean skip = pts == lastQueuedPts || pts < videoEditUs;
-                    Image img = null;
-                    FrameSlot slot = null;
-                    boolean converted = false;
                     try {
-                        if (!skip) {
-                            try { img = dec.getOutputImage(oi); } catch (Exception ignored) { }
-                            if (img != null) {
-                                slot = free.take();
+                        if (!skip && bi.size > 0) {
+                            try (Image img = dec.getOutputImage(oi)) {
+                                if (img == null) throw new IllegalStateException("解码器未提供 YUV 图像");
+                                FrameSlot slot = free.take();
                                 long t0 = System.nanoTime();
-                                try {
-                                    int iw = img.getWidth(), ih = img.getHeight();
-                                    if (iw == srcW && ih == srcH) {
-                                        if (convertW == srcW && convertH == srcH) {
-                                            converted = yuv.toBitmap(img, slot.raw, convertScratch, srcW, srcH);
-                                        } else {
-                                            converted = yuv.toBitmapScaled(img, slot.raw, convertScratch,
-                                                    srcW, srcH, convertW, convertH);
-                                        }
-                                    } else {
-                                        // 少数编码流会输出裁剪后的画面尺寸，按实际尺寸直接缩放到槽尺寸，
-                                        // 否则 toBitmap 会返回 false，整段视频变成 0 帧。
-                                        converted = yuv.toBitmapScaled(img, slot.raw, convertScratch,
-                                                iw, ih, convertW, convertH);
-                                    }
-                                } finally {
-                                    yuvTotal += System.nanoTime() - t0;
-                                    img.close();
+                                if (!yuv.toBitmap(img, img.getCropRect(), slot.raw, convertScratch,
+                                        convertW, convertH)) {
+                                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                                    throw new IllegalStateException("无法转换视频帧 " + pts);
                                 }
+                                yuvTotal += System.nanoTime() - t0;
+                                slot.ptsUs = pts;
+                                ready.put(slot);
+                                lastQueuedPts = pts;
                             }
                         }
                     } finally {
                         dec.releaseOutputBuffer(oi, false);
-                    }
-                    if (converted && slot != null) {
-                        slot.ptsUs = pts;
-                        ready.put(slot);
-                        lastQueuedPts = pts;
-                    } else if (slot != null) {
-                        free.put(slot);
                     }
                     if (eos) outputDone = true;
                 }
@@ -845,14 +834,13 @@ class VideoWatermark {
                 failure.compareAndSet(null, t);
             } finally {
                 stats.yuvNs = yuvTotal;
-                try { ready.put(eosSlot); }
-                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                ready.add(eosSlot);
             }
         }, "vl-decode");
         producer.start();
 
+        SurfaceBlitter cpuBlitter = blitter;
         try {
-            SurfaceBlitter cpuBlitter = blitter;
             while (true) {
                 FrameSlot slot = ready.take();
                 if (slot.eos) break;
@@ -916,7 +904,16 @@ class VideoWatermark {
             Log.e(TAG, "合成/编码线程失败", t);
             throw t;
         } finally {
-            if (producer.isAlive()) producer.join(5000);
+            // A failed consumer can leave the producer blocked on free.take().
+            // Never recycle frame slots or release the codec before all readers exit.
+            if (producer.isAlive()) producer.interrupt();
+            boolean interrupted = false;
+            while (producer.isAlive()) {
+                try { producer.join(); }
+                catch (InterruptedException e) { interrupted = true; }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
+            if (cpuBlitter != null && cpuBlitter != blitter) cpuBlitter.release();
             slotA.recycle();
             if (slotB != null) slotB.recycle();
         }
@@ -1098,7 +1095,7 @@ class VideoWatermark {
                 continue;
             }
             if (oi < 0) continue;
-            if (bi.size > 0) {
+            if (bi.size > 0 && (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                 ByteBuffer ob = enc.getOutputBuffer(oi);
                 if (ob != null) {
                     ob.position(bi.offset);

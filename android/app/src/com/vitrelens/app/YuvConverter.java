@@ -1,6 +1,9 @@
 package com.vitrelens.app;
 
 import android.graphics.Bitmap;
+import android.graphics.Rect;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import android.media.Image;
 import android.media.MediaFormat;
 
@@ -180,53 +183,84 @@ final class YuvConverter {
                 | ((LINEAR_TO_SRGB[ng] & 0xFF) << 8) | (LINEAR_TO_SRGB[nb] & 0xFF);
     }
 
-    boolean toBitmap(Image img, Bitmap bmp, int[] scratch, int W, int H) {
-        Image.Plane[] planes = img.getPlanes();
-        if (planes == null || planes.length < 3) return false;
-        if (img.getWidth() != W || img.getHeight() != H) return false;
+    // Image planes stay valid only until the caller releases the decoder output.
+    // Cancellation must wait for every reader, even when interrupted mid-conversion.
+    private static void awaitReaders(CountDownLatch done) {
+        boolean interrupted = false;
+        for (;;) {
+            try {
+                done.await();
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
 
-        ByteBuffer yB = planes[0].getBuffer();
-        ByteBuffer uB = planes[1].getBuffer();
-        ByteBuffer vB = planes[2].getBuffer();
-        int yRow = planes[0].getRowStride(), yPix = planes[0].getPixelStride();
-        int uRow = planes[1].getRowStride(), uPix = planes[1].getPixelStride();
-        int vRow = planes[2].getRowStride(), vPix = planes[2].getPixelStride();
+    interface Rows {
+        void convert(int from, int to);
+    }
 
-        int workers = W * H >= 1000000 ? Math.max(2, Math.min(6,
-                Runtime.getRuntime().availableProcessors())) : 1;
+    static boolean runRows(int height, int workers, Rows rows) {
         if (workers == 1) {
-            convertRows(yB, uB, vB, yRow, yPix, uRow, uPix, vRow, vPix,
-                    scratch, W, H, 0, H);
-        } else {
-            final java.util.concurrent.CountDownLatch done =
-                    new java.util.concurrent.CountDownLatch(workers);
-            final java.util.concurrent.atomic.AtomicBoolean ok =
-                    new java.util.concurrent.atomic.AtomicBoolean(true);
-            for (int i = 0; i < workers; i++) {
-                final int from = H * i / workers;
-                final int to = H * (i + 1) / workers;
-                // duplicate() 共享内容但各自拥有 position，避免多线程争抢缓冲区游标。
-                final ByteBuffer fy = yB.duplicate(), fu = uB.duplicate(), fv = vB.duplicate();
+            rows.convert(0, height);
+            return true;
+        }
+        CountDownLatch done = new CountDownLatch(workers);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        int submitted = 0;
+        try {
+            for (; submitted < workers; submitted++) {
+                int from = height * submitted / workers;
+                int to = height * (submitted + 1) / workers;
                 CPU_POOL.execute(() -> {
                     try {
-                        convertRows(fy, fu, fv, yRow, yPix, uRow, uPix, vRow, vPix,
-                                scratch, W, H, from, to);
+                        rows.convert(from, to);
                     } catch (Throwable t) {
-                        ok.set(false);
+                        failure.compareAndSet(null, t);
                     } finally {
                         done.countDown();
                     }
                 });
             }
-            try {
-                done.await();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-            if (!ok.get()) return false;
+        } finally {
+            for (int i = submitted; i < workers; i++) done.countDown();
+            awaitReaders(done);
         }
-        bmp.setPixels(scratch, 0, W, 0, 0, W, H);
+        if (failure.get() != null) throw new IllegalStateException("YUV 转换失败", failure.get());
+        return !Thread.currentThread().isInterrupted();
+    }
+
+    boolean toBitmap(Image img, Rect crop, Bitmap bmp, int[] scratch, int w, int h) {
+        Image.Plane[] planes = img.getPlanes();
+        if (planes == null || planes.length < 3 || w <= 0 || h <= 0 || crop.isEmpty()
+                || crop.left < 0 || crop.top < 0 || crop.right > img.getWidth()
+                || crop.bottom > img.getHeight()) return false;
+
+        ByteBuffer y = planes[0].getBuffer().slice();
+        ByteBuffer u = planes[1].getBuffer().slice();
+        ByteBuffer v = planes[2].getBuffer().slice();
+        int yr = planes[0].getRowStride(), yp = planes[0].getPixelStride();
+        int ur = planes[1].getRowStride(), up = planes[1].getPixelStride();
+        int vr = planes[2].getRowStride(), vp = planes[2].getPixelStride();
+        boolean direct = crop.left == 0 && crop.top == 0 && crop.width() == w && crop.height() == h;
+        int workers = w * h >= (direct ? 1000000 : 500000) ? Math.max(2, Math.min(6,
+                Runtime.getRuntime().availableProcessors())) : 1;
+        Rows rows;
+        if (direct) {
+            rows = (from, to) -> convertRows(y.duplicate(), u.duplicate(), v.duplicate(),
+                    yr, yp, ur, up, vr, vp, scratch, w, h, from, to);
+        } else {
+            // Map in full plane coordinates before subsampling U/V, including odd crop origins.
+            int[] x0 = new int[w], x1 = new int[w], fx = new int[w];
+            mapColumns(crop.left, crop.width(), w, x0, x1, fx);
+            rows = (from, to) -> convertRowsScaled(y.duplicate(), u.duplicate(), v.duplicate(),
+                    yr, yp, ur, up, vr, vp, scratch, crop.right, crop.height(), w, h,
+                    from, to, x0, x1, fx, crop.top);
+        }
+        if (!runRows(h, workers, rows)) return false;
+        bmp.setPixels(scratch, 0, w, 0, 0, w, h);
         return true;
     }
 
@@ -246,14 +280,9 @@ final class YuvConverter {
             yB.position(y * yRow);
             int n = Math.min(yLen, yB.remaining());
             yB.get(yLine, 0, n);
-            if ((y & 1) == 0) {
-                int cy = (y >> 1) * uRow;
-                uB.position(cy);
-                int un = Math.min(cLen, uB.remaining());
-                uB.get(uLine, 0, un);
-                vB.position(cy);
-                int vn = Math.min(cLen, vB.remaining());
-                vB.get(vLine, 0, vn);
+            if (y == fromY || (y & 1) == 0) {
+                readRow(uB, uRow, y >> 1, uLine, cLen);
+                readRow(vB, vRow, y >> 1, vLine, cLen);
             }
             int base = y * W;
             for (int x = 0; x < W; x++) {
@@ -281,64 +310,22 @@ final class YuvConverter {
         }
     }
 
-    /**
-     * 解码后的直接降采样：不创建完整源尺寸 ARGB。
-     * Y 用双线性，U/V 用四点平均；颜色矩阵与 HDR LUT 和原路径完全一致。
-     */
-    boolean toBitmapScaled(Image img, Bitmap bmp, int[] scratch,
-                           int srcW, int srcH, int dstW, int dstH) {
-        Image.Plane[] planes = img.getPlanes();
-        if (planes == null || planes.length < 3) return false;
-        if (img.getWidth() != srcW || img.getHeight() != srcH) return false;
-        if (dstW <= 0 || dstH <= 0) return false;
-
-        ByteBuffer yB = planes[0].getBuffer(), uB = planes[1].getBuffer(), vB = planes[2].getBuffer();
-        int yRow = planes[0].getRowStride(), yPix = planes[0].getPixelStride();
-        int uRow = planes[1].getRowStride(), uPix = planes[1].getPixelStride();
-        int vRow = planes[2].getRowStride(), vPix = planes[2].getPixelStride();
-
-        int[] x0 = new int[dstW], x1 = new int[dstW], fx = new int[dstW];
+    static void mapColumns(int left, int srcW, int dstW, int[] x0, int[] x1, int[] fx) {
         for (int x = 0; x < dstW; x++) {
             float cx = (x + 0.5f) * srcW / dstW - 0.5f;
             int a = (int) Math.floor(cx);
             float f = cx - a;
-            x0[x] = Math.max(0, Math.min(srcW - 1, a));
-            x1[x] = Math.max(0, Math.min(srcW - 1, a + 1));
+            x0[x] = left + Math.max(0, Math.min(srcW - 1, a));
+            x1[x] = left + Math.max(0, Math.min(srcW - 1, a + 1));
             fx[x] = Math.max(0, Math.min(1024, Math.round(f * 1024)));
         }
+    }
 
-        int workers = dstW * dstH >= 500000 ? Math.max(2, Math.min(6,
-                Runtime.getRuntime().availableProcessors())) : 1;
-        if (workers == 1) {
-            convertRowsScaled(yB, uB, vB, yRow, yPix, uRow, uPix, vRow, vPix,
-                    scratch, srcW, srcH, dstW, dstH, 0, dstH, x0, x1, fx);
-        } else {
-            final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(workers);
-            final java.util.concurrent.atomic.AtomicBoolean ok = new java.util.concurrent.atomic.AtomicBoolean(true);
-            for (int i = 0; i < workers; i++) {
-                final int from = dstH * i / workers, to = dstH * (i + 1) / workers;
-                final ByteBuffer fy = yB.duplicate(), fu = uB.duplicate(), fv = vB.duplicate();
-                CPU_POOL.execute(() -> {
-                    try {
-                        convertRowsScaled(fy, fu, fv, yRow, yPix, uRow, uPix, vRow, vPix,
-                                scratch, srcW, srcH, dstW, dstH, from, to, x0, x1, fx);
-                    } catch (Throwable t) {
-                        ok.set(false);
-                    } finally {
-                        done.countDown();
-                    }
-                });
-            }
-            try {
-                done.await();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-            if (!ok.get()) return false;
-        }
-        bmp.setPixels(scratch, 0, dstW, 0, 0, dstW, dstH);
-        return true;
+    // Match luma weights. Equal weighting bleeds chroma across 2x2 blocks even at 1:1.
+    private static int interpolate(byte[] top, byte[] bottom, int a, int b, int fx, int fy) {
+        int t = (top[a] & 255) * (1024 - fx) + (top[b] & 255) * fx;
+        int u = (bottom[a] & 255) * (1024 - fx) + (bottom[b] & 255) * fx;
+        return (t * (1024 - fy) + u * fy + (1 << 19)) >> 20;
     }
 
     private static void readRow(ByteBuffer b, int stride, int row, byte[] line, int len) {
@@ -350,7 +337,7 @@ final class YuvConverter {
     void convertRowsScaled(ByteBuffer yB, ByteBuffer uB, ByteBuffer vB,
                                    int yRow, int yPix, int uRow, int uPix, int vRow, int vPix,
                                    int[] scratch, int srcW, int srcH, int dstW, int dstH,
-                                   int fromY, int toY, int[] x0, int[] x1, int[] fx) {
+                                   int fromY, int toY, int[] x0, int[] x1, int[] fx, int top) {
         int cw = (srcW + 1) / 2;
         int yLen = srcW * yPix, cLen = cw * Math.max(uPix, vPix);
         byte[] y0 = new byte[yLen], y1 = new byte[yLen];
@@ -362,8 +349,8 @@ final class YuvConverter {
             float cy = (y + 0.5f) * srcH / dstH - 0.5f;
             int ay = (int) Math.floor(cy);
             float fyf = cy - ay;
-            int sy0 = Math.max(0, Math.min(srcH - 1, ay));
-            int sy1 = Math.max(0, Math.min(srcH - 1, ay + 1));
+            int sy0 = top + Math.max(0, Math.min(srcH - 1, ay));
+            int sy1 = top + Math.max(0, Math.min(srcH - 1, ay + 1));
             int fy = Math.max(0, Math.min(1024, Math.round(fyf * 1024)));
             readRow(yB, yRow, sy0, y0, yLen);
             readRow(yB, yRow, sy1, y1, yLen);
@@ -375,18 +362,10 @@ final class YuvConverter {
             int base = y * dstW;
             for (int x = 0; x < dstW; x++) {
                 int xa = x0[x] * yPix, xb = x1[x] * yPix, f = fx[x];
-                int y00 = y0[xa] & 0xFF, y01 = y0[xb] & 0xFF;
-                int y10 = y1[xa] & 0xFF, y11 = y1[xb] & 0xFF;
-                int yt = (y00 * (1024 - f) + y01 * f + 512) >> 10;
-                int yb = (y10 * (1024 - f) + y11 * f + 512) >> 10;
-                int Y = (yt * (1024 - fy) + yb * fy + 512) >> 10;
-
-                int ca = (x0[x] >> 1) * uPix, cb = (x1[x] >> 1) * uPix;
-                int va = (x0[x] >> 1) * vPix, vb = (x1[x] >> 1) * vPix;
-                int U = ((u0[ca] & 0xFF) + (u0[cb] & 0xFF)
-                        + (u1[ca] & 0xFF) + (u1[cb] & 0xFF) + 2) >> 2;
-                int V = ((v0[va] & 0xFF) + (v0[vb] & 0xFF)
-                        + (v1[va] & 0xFF) + (v1[vb] & 0xFF) + 2) >> 2;
+                int Y = interpolate(y0, y1, xa, xb, f, fy);
+                int ca = x0[x] >> 1, cb = x1[x] >> 1;
+                int U = interpolate(u0, u1, ca * uPix, cb * uPix, f, fy);
+                int V = interpolate(v0, v1, ca * vPix, cb * vPix, f, fy);
 
                 int c = Y - yOffset, d = U - 128, e = V - 128;
                 int r = (yScale * c + rCr * e + 512) >> 10;
